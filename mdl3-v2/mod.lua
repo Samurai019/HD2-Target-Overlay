@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.13.2 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.14.0 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.13.2'
+local VERSION = '2.14.0'
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
 local SCAN_LOG_PATH = nil
@@ -39,11 +39,21 @@ local MAP_CY = 816.0
 local MAP_RADIUS = 223.5
 local MAP_WORLD_HALF = 398.47
 local MAP_360_HALF = 359.64
+local MAP_CITY_HALF = 350.00
 local MAP_333_HALF = 333.00
 local MAP_300_HALF = 301.41
 local MAP_280_HALF = 281.99
 local MAP_150_HALF = 149.00
-local MAP_PRESETS = {398.47, 359.64, 333.00, 301.41, 281.99, 149.00}
+local MAP_PRESETS = {398.47, 359.64, 350.00, 333.00, 301.41, 281.99, 149.00}
+-- Verified high-frequency Mega-City street/building hashes (absent on wilderness maps)
+local CITY_SIGNATURE_HASHES = {
+    '68d8727c38c686ab',
+    '719aca24bd2a9da6',
+    '36888c650deea732',
+    '92d3e9abc49ae50c',
+}
+-- Universal playable-area 1-mesh gameplay prop (strictly bounded inside playable circle across factions)
+local PLAYABLE_RULER_HASH = 'be100e137a1b7672'
 local CURSOR_DISC_RADIUS = 200.0 -- verified: 223.5 - 23.5 = 200.0px
 
 -- Exact 3 vanilla zoom scales
@@ -154,6 +164,15 @@ local OPTION_SPECS = {
     {key = 'discover_radius', id = 'astla.target_overlay.discover_radius', type = 'slider', min = 10, max = 80, step = 5, default = 35,
         label = '支线靠近隐藏距离（米）',
         description = '靠近支线此距离内自动隐藏白框（默认35米）。'},
+    {key = 'mouse_sens', id = 'astla.target_overlay.mouse_sens', type = 'slider', min = 1, max = 200, step = 1, default = 50,
+        label = '鼠标灵敏度（x100）',
+        description = '对应游戏鼠标灵敏度乘100（如0.07填7，默认0.50填50）。'},
+    {key = 'map_sens', id = 'astla.target_overlay.map_sens', type = 'slider', min = 10, max = 200, step = 5, default = 100,
+        label = '鼠标地图灵敏度（%）',
+        description = '对应游戏鼠标地图灵敏度（1.00填100）。'},
+    {key = 'hud_curve', id = 'astla.target_overlay.hud_curve', type = 'slider', min = 0, max = 100, step = 5, default = 0,
+        label = 'HUD 弧度（%）',
+        description = '对应游戏HUD弧度（关闭填0，半弧填50，全弧填100）。'},
     {key = 'debug_mode', id = 'astla.target_overlay.debug_mode', type = 'toggle', default = false,
         label = '调试模式',
         description = '显示校准十字/状态栏，并启用F9抓取与扫描日志。'},
@@ -497,6 +516,12 @@ local function subscribe_hub()
     if ok1 and s1 ~= nil then state.subs[#state.subs + 1] = s1 end
     local ok2, s2 = pcall(D.on, 'entity_died', function(e) pcall(record_destroyed, e, false) end)
     if ok2 and s2 ~= nil then state.subs[#state.subs + 1] = s2 end
+    local ok3, s3 = pcall(D.on, 'mission_started', function(e)
+        if type(e) == 'table' and type(e.mode) == 'string' then
+            state.mission_mode = e.mode
+        end
+    end)
+    if ok3 and s3 ~= nil then state.subs[#state.subs + 1] = s3 end
 end
 
 -- Destroyed-state visible mesh IdString32 hashes (verified live from last_scan.log).
@@ -676,7 +701,12 @@ local function menu_step(menu)
                 cfg.step = spec.step or 1
             end
             local ok, res = pcall(menu.register_option, spec.id, cfg)
-            if ok and res == true then
+            local exists = (ok and res == true)
+            if not exists then
+                local ok_g, cur = pcall(menu.get, spec.id)
+                if ok_g and cur ~= nil then exists = true end
+            end
+            if exists then
                 local opt = spec
                 pcall(menu.on_change, spec.id, function(v) apply(opt, v) end)
                 state.option_links[spec.id] = true
@@ -881,16 +911,24 @@ local function classify_map_size_hist(bins, step_m)
     for b = 0, max_b do
         dens[b] = (bins[b] or 0) / (2 * b + 1)
     end
-    -- Core interior baseline density: 40m..140m
+    -- Robust interior baseline: 75th percentile across 40m..280m (immune to empty lakes/pits at map center)
     local b_lo = math.floor(40 / step_m)
-    local b_hi = math.floor(140 / step_m) - 1
+    local b_hi = math.min(max_b, math.floor(280 / step_m) - 1)
     local core = {}
     for b = b_lo, b_hi do core[#core + 1] = dens[b] or 0 end
     table.sort(core)
-    local base = core[math.floor((#core + 1) / 2)] or 0
+    local base = core[math.max(1, math.floor(#core * 0.75 + 0.5))] or 0
     if base <= 0.5 then return MAP_WORLD_HALF, 0 end
 
-    local thresh = 0.35 * base
+    -- Outer out-of-bounds background noise floor (420m..460m)
+    local bg_lo = math.floor(420 / step_m)
+    local bg_list = {}
+    for b = bg_lo, max_b do bg_list[#bg_list + 1] = dens[b] or 0 end
+    table.sort(bg_list)
+    local bg = (#bg_list > 0) and (bg_list[math.floor((#bg_list + 1) / 2)] or 0) or 0
+    if bg >= base * 0.5 then bg = 0 end
+
+    local thresh = bg + 0.35 * (base - bg)
     local edge = 160
     local min_b = math.floor(100 / step_m)
     for b = max_b, min_b, -1 do
@@ -920,8 +958,98 @@ local function classify_map_size_hist(bins, step_m)
     end
 end
 
+local function is_mega_city_world(sr, world)
+    if not sr.IdString64 or type(sr.IdString64.from_hex) ~= 'function'
+        or type(sr.World.units_by_resource) ~= 'function' then
+        return false
+    end
+    local hits = 0
+    for _, hex in ipairs(CITY_SIGNATURE_HASHES) do
+        local ok_id, id64 = pcall(sr.IdString64.from_hex, hex)
+        if ok_id and id64 ~= nil then
+            local ok_u, list = pcall(sr.World.units_by_resource, world, id64)
+            if ok_u and type(list) == 'table' then
+                local n = 0
+                for _ in pairs(list) do
+                    n = n + 1
+                    if n >= 30 then break end
+                end
+                if n >= 30 then hits = hits + 1 end
+            end
+        end
+    end
+    return hits >= 2
+end
+
 local function detect_map_size_from_world(sr, world)
     if state.manual_size then return end
+    local function apply_half(half, edge)
+        state.last_edge = math.floor((edge or 0) + 0.5)
+        if type(half) == 'number' and half > 100 then
+            state.world_half = half
+            if state.zoom_tier == 1 then
+                state.scale = MAP_RADIUS / state.world_half
+                state.zoom_to = state.scale
+                state.zoom_t = 1.0
+            end
+            state.dirty = true
+        end
+    end
+
+    -- Priority 1: Authoritative HD2Data mission mode (Horde = 149m, Blitz = 301.4m)
+    if state.mission_mode == 'Horde' then
+        apply_half(MAP_150_HALF, 150)
+        return
+    elseif state.mission_mode == 'Blitz' then
+        apply_half(MAP_300_HALF, 300)
+        return
+    end
+
+    -- Priority 2: Mega-City signature (700m diameter = 350m radius, verified on hologram & live pan)
+    if is_mega_city_world(sr, world) then
+        apply_half(MAP_CITY_HALF, 350)
+        return
+    end
+
+    -- Priority 3: Universal playable-area ruler hash (immune to outer decorative walls/factories)
+    if sr.IdString64 and type(sr.IdString64.from_hex) == 'function'
+        and type(sr.World.units_by_resource) == 'function' then
+        local ok_id, id64 = pcall(sr.IdString64.from_hex, PLAYABLE_RULER_HASH)
+        if ok_id and id64 ~= nil then
+            local ok_u, list = pcall(sr.World.units_by_resource, world, id64)
+            if ok_u and type(list) == 'table' then
+                local cnt, max_r = 0, 0
+                for _, u in pairs(list) do
+                    local ok_a, alive = pcall(sr.Unit.alive, u)
+                    if ok_a and alive then
+                        local x, y = unit_pos(sr, u, 'ruler')
+                        if x ~= nil then
+                            local r = math.sqrt(x * x + y * y)
+                            if r >= 1.0 and r < 460.0 then
+                                cnt = cnt + 1
+                                if r > max_r then max_r = r end
+                            end
+                        end
+                    end
+                end
+                if cnt >= 20 then
+                    -- Empirically verified across factions:
+                    --   Blitz (301.4m) -> 308.9m; Mega-Factory (333m) -> 327.1m; 400m Wilderness -> 367.4~367.6m.
+                    local half
+                    if max_r < 220 then half = MAP_150_HALF
+                    elseif max_r < 285 then half = MAP_280_HALF
+                    elseif max_r < 312 then half = MAP_300_HALF
+                    elseif max_r < 336 then half = MAP_333_HALF
+                    elseif max_r < 355 then half = MAP_CITY_HALF
+                    else half = MAP_WORLD_HALF end
+                    apply_half(half, max_r)
+                    return
+                end
+            end
+        end
+    end
+
+    -- Priority 4: 10m annulus unit-density falloff
     if type(sr.World.units) ~= 'function' or type(sr.Unit.num_scene_graph_items) ~= 'function' then
         return
     end
@@ -955,16 +1083,7 @@ local function detect_map_size_from_world(sr, world)
         end
     end
     local half, edge = classify_map_size_hist(bins, step_m)
-    state.last_edge = math.floor((edge or 0) + 0.5)
-    if type(half) == 'number' and half > 100 then
-        state.world_half = half
-        if state.zoom_tier == 1 then
-            state.scale = MAP_RADIUS / state.world_half
-            state.zoom_to = state.scale
-            state.zoom_t = 1.0
-        end
-        state.dirty = true
-    end
+    apply_half(half, edge)
 end
 
 local function target_scale_for_tier(tier)
@@ -1115,13 +1234,20 @@ local function dump_nearby_units(sr, world, px, py)
     f:close()
 end
 
+local function effective_pan_gain(sc)
+    local ms = (state.options and tonumber(state.options.mouse_sens)) or 7
+    local mps = (state.options and tonumber(state.options.map_sens)) or 100
+    return PAN_GAIN_AT_UNIT_SCALE * (ms / 7.0) * (mps / 100.0) / sc
+end
+
 local function poll_map_inputs(sr, px_world, py_world)
     init_inputs(sr)
     local changed = false
     local M = sr and sr.Mouse
     if type(M) == 'table' then
         -- 1. Scroll wheel zoom (exact 3 tiers: 0.560897 / 1.500000 / 3.000000)
-        if state.m_wheel_idx ~= nil and type(M.axis) == 'function' then
+        -- Vanilla ignores scroll input while a zoom transition animation is in progress.
+        if state.zoom_t >= 1.0 and state.m_wheel_idx ~= nil and type(M.axis) == 'function' then
             local ok, v = pcall(M.axis, state.m_wheel_idx)
             if ok and v ~= nil then
                 local _, wy = v3_xyz(sr, v)
@@ -1163,7 +1289,7 @@ local function poll_map_inputs(sr, px_world, py_world)
                     local dx, dy = v3_xyz(sr, v)
                     if dx ~= nil and (math.abs(dx) > 0.01 or math.abs(dy) > 0.01) then
                         local sc = state.scale
-                        local gain = PAN_GAIN_AT_UNIT_SCALE / sc
+                        local gain = effective_pan_gain(sc)
                         local nx = state.cursor_target_x + dx * gain
                         local ny = state.cursor_target_y - dy * gain
                         nx, ny = clamp_cursor_world(nx, ny, sc, state.world_half)
@@ -1310,15 +1436,27 @@ local function clear_overlay()
     end
 end
 
+-- Vertical HUD contraction fitted to native icons at curve 0 / 0.5 / 1 (verified in v1.1.9-1.3.7).
+-- Strength 0.15 matches the native parameter setter; X is unchanged.
+local function hud_warp(x, y, sw, sh, curve_pct)
+    local amount = (curve_pct or 0) * 0.01
+    if amount <= 0 then return x, y end
+    local nx = 2.0 * x / sw - 1.0
+    local factor = 1.0 - 0.15 * amount * (1.0 - nx * nx)
+    local half_h = sh * 0.5
+    return x, half_h + (y - half_h) * factor
+end
+
 local function draw_overlay(px_world, py_world)
     local c = ensure_canvas()
     if not c then return end
 
-    local sw = 1920
+    local sw, sh = 1920, 1080
     if type(c.screen) == 'function' then
         local ok_s, scr = pcall(function() return c:screen() end)
-        if ok_s and type(scr) == 'table' and type(scr.w) == 'number' and scr.w > 0 then
-            sw = scr.w
+        if ok_s and type(scr) == 'table' then
+            if type(scr.w) == 'number' and scr.w > 0 then sw = scr.w end
+            if type(scr.h) == 'number' and scr.h > 0 then sh = scr.h end
         end
     end
     local cx = sw - MAP_OFFSET_RIGHT
@@ -1326,6 +1464,7 @@ local function draw_overlay(px_world, py_world)
     local r = MAP_RADIUS
     local r2 = (r - 8) * (r - 8)
     local cx_w, cy_w, sc = compute_map_center(px_world, py_world)
+    local curve_pct = (state.options and tonumber(state.options.hud_curve)) or 0
 
     pcall(function()
         c:begin()
@@ -1334,7 +1473,8 @@ local function draw_overlay(px_world, py_world)
             local sy = cy - (m.y - cy_w) * sc
             local dx, dy = sx - cx, sy - cy
             if dx * dx + dy * dy <= r2 then
-                draw_marker(c, sx, sy, m.kind)
+                local wx, wy = hud_warp(sx, sy, sw, sh, curve_pct)
+                draw_marker(c, wx, wy, m.kind)
             end
         end
         if is_debug_enabled() then
@@ -1343,7 +1483,8 @@ local function draw_overlay(px_world, py_world)
                 local sy = cy - (py_world - cy_w) * sc
                 local dx, dy = sx - cx, sy - cy
                 if dx * dx + dy * dy <= r2 then
-                    draw_marker(c, sx, sy, 'player')
+                    local wx, wy = hud_warp(sx, sy, sw, sh, curve_pct)
+                    draw_marker(c, wx, wy, 'player')
                 end
             end
             if state.pan_active then
@@ -1351,17 +1492,20 @@ local function draw_overlay(px_world, py_world)
                 local csy = cy - (state.cursor_y - cy_w) * sc
                 local cdx, cdy = csx - cx, csy - cy
                 if cdx * cdx + cdy * cdy <= r2 then
+                    local wx, wy = hud_warp(csx, csy, sw, sh, curve_pct)
                     local ccol = {0, 229, 255, 255}
-                    draw_polygon(c, csx, csy, 10, 4, 0, 2.0, ccol)
-                    c:line(csx - 6, csy, csx + 6, csy, 1.5, ccol)
-                    c:line(csx, csy - 6, csx, csy + 6, 1.5, ccol)
+                    draw_polygon(c, wx, wy, 10, 4, 0, 2.0, ccol)
+                    c:line(wx - 6, wy, wx + 6, wy, 1.5, ccol)
+                    c:line(wx, wy - 6, wx, wy + 6, 1.5, ccol)
                 end
             end
             local d_str = ''
             if state.pan_active and px_world ~= nil and py_world ~= nil then
                 d_str = string.format(' d=(%+.0f,%+.0f)', state.cursor_x - px_world, state.cursor_y - py_world)
             end
-            local info = string.format('%.0fm(e%d) T%d(%.2f)%s', state.world_half, state.last_edge or 0, state.zoom_tier, sc, d_str)
+            local ms = (state.options and tonumber(state.options.mouse_sens)) or 50
+            local hc = (state.options and tonumber(state.options.hud_curve)) or 0
+            local info = string.format('%.0fm(e%d) T%d(%.2f) s%d c%d%s', state.world_half, state.last_edge or 0, state.zoom_tier, sc, ms, hc, d_str)
             c:text(info, cx - 105, cy + r + 8, {size = 13, color = {180, 235, 255, 220}})
         end
         c:finish()
@@ -1392,6 +1536,8 @@ local mod = {
     _is_objective_discovered = is_objective_discovered,
     _menu_step = menu_step,
     _kind_enabled = kind_enabled,
+    _hud_warp = hud_warp,
+    _effective_pan_gain = effective_pan_gain,
     _state = state,
 }
 

@@ -230,6 +230,47 @@ class MinimapOverlayTests(unittest.TestCase):
         self.assertEqual(int(st[b'options'][b'discover_radius']), 25)
         self.assertTrue(bool(st[b'options'][b'debug_mode']))
 
+    def test_sensitivity_hud_curve_and_hot_reload_sync(self):
+        st = self.mod[b'_state']
+        pan_gain = self.mod[b'_effective_pan_gain']
+        hud_warp = self.mod[b'_hud_warp']
+        menu_step = self.mod[b'_menu_step']
+
+        # Linear scaling with mouse_sens and map_sens
+        st[b'options'][b'mouse_sens'] = 7
+        st[b'options'][b'map_sens'] = 100
+        self.assertAlmostEqual(float(pan_gain(1.0)), 0.355, places=5)
+        st[b'options'][b'mouse_sens'] = 14
+        self.assertAlmostEqual(float(pan_gain(1.0)), 0.710, places=5)
+        st[b'options'][b'map_sens'] = 50
+        self.assertAlmostEqual(float(pan_gain(1.0)), 0.355, places=5)
+
+        # HUD vertical contraction (0% identity, 100% contracts toward vertical center)
+        x0, y0 = hud_warp(1672.0, 816.0, 1920.0, 1080.0, 0)
+        x1, y1 = hud_warp(1672.0, 816.0, 1920.0, 1080.0, 100)
+        self.assertEqual((float(x0), float(y0)), (1672.0, 816.0))
+        self.assertEqual(float(x1), 1672.0)
+        self.assertLess(float(y1), 816.0)
+        self.assertGreater(float(y1), 790.0)
+
+        # Hot-reload re-binds when ModOptionsMenu.register_option returns false ('already registered')
+        reload_menu = self.lua.eval('''(function()
+            local vals = { ['astla.target_overlay.mouse_sens'] = 14, ['astla.target_overlay.hud_curve'] = 50 }
+            local cbs = {}
+            return {
+                api = 1,
+                register_option = function(id, cfg) return false, 'already registered' end,
+                on_change = function(id, fn) cbs[id] = fn; return true end,
+                get = function(id) return vals[id] end,
+                trigger = function(id, v) vals[id] = v; if cbs[id] then cbs[id](v) end end,
+            }
+        end)()''')
+        menu_step(reload_menu)
+        self.assertEqual(int(st[b'options'][b'mouse_sens']), 14)
+        self.assertEqual(int(st[b'options'][b'hud_curve']), 50)
+        reload_menu[b'trigger'](b'astla.target_overlay.mouse_sens', 7)
+        self.assertEqual(int(st[b'options'][b'mouse_sens']), 7)
+
     def test_mod_manager_zip_package_format(self):
         import json, re, struct, zipfile
         mod_src = (ROOT / 'mdl3-v2' / 'mod.lua').read_bytes()
