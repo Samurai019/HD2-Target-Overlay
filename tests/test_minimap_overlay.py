@@ -231,8 +231,12 @@ class MinimapOverlayTests(unittest.TestCase):
         self.assertTrue(bool(st[b'options'][b'debug_mode']))
 
     def test_mod_manager_zip_package_format(self):
-        import json, struct, zipfile
-        zip_path = ROOT / 'mdl3-v2' / 'dist' / 'Target-Overlay-2.13.1-MDL3.zip'
+        import json, re, struct, zipfile
+        mod_src = (ROOT / 'mdl3-v2' / 'mod.lua').read_bytes()
+        m = re.search(rb"local\s+VERSION\s*=\s*'([^']+)'", mod_src)
+        self.assertIsNotNone(m)
+        version = m.group(1).decode('utf-8')
+        zip_path = ROOT / 'mdl3-v2' / 'dist' / f'Target-Overlay-{version}-MDL3.zip'
         self.assertTrue(zip_path.exists(), f'Missing release zip: {zip_path}')
         with zipfile.ZipFile(zip_path, 'r') as zf:
             self.assertIsNone(zf.testzip())
@@ -254,7 +258,7 @@ class MinimapOverlayTests(unittest.TestCase):
             self.assertEqual((magic, type_cnt, item_cnt), (0xF0000011, 1, 1))
             src_len, ver = struct.unpack_from('<II', patch, 192)
             self.assertEqual(ver, 2)
-            self.assertEqual(patch[200 : 200 + src_len], (ROOT / 'mdl3-v2' / 'mod.lua').read_bytes())
+            self.assertEqual(patch[200 : 200 + src_len], mod_src)
 
 
 if __name__ == '__main__':

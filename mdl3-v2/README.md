@@ -29,8 +29,8 @@
 
 ### 方式一：使用 Mod 管理器导入（推荐，支持 Arsenal / HD2ModManager）
 1. 确保已在管理器中安装并启用 **MDL3 (3.6.0+)** 与 **HD2 Data Hub (0.7.5+)**。
-2. 从 [Releases](https://github.com/Samurai019/HD2-Target-Overlay/releases) 下载 `Target-Overlay-2.13.1-MDL3.zip`。
-3. 直接将该 ZIP 导入 **Arsenal** 或 **HD2ModManager**，勾选 `Target Overlay 2.13.1` 选项。
+2. 从 [Releases](https://github.com/Samurai019/HD2-Target-Overlay/releases) 下载 `Target-Overlay-2.13.2-MDL3.zip`。
+3. 直接将该 ZIP 导入 **Arsenal** 或 **HD2ModManager**，勾选 `Target Overlay 2.13.2` 选项。
 4. **注意部署顺序**：请确保 **MDL3.6 位于最高优先级（最后部署）**，然后点击 Deploy 并启动游戏。
 5. 若之前手动放过散装版 `Mods\TargetOverlay2\mod.lua`，请先删除或关闭，避免重复加载。
 
@@ -47,8 +47,25 @@
 - `0`：重置为自动识别的地图半径
 - 推荐游戏内鼠标设置：**鼠标地图灵敏度 `1.00`**、**鼠标平滑 `开`**、**鼠标加速 `0.00`**。
 
-## 本地打包与测试
-```bash
+## 本地打包与发布方式（Arsenal / HD2ModManager）
+
+本目录的 [build.py](build.py) 会自动完成以下工作，生成可直接导入 **Arsenal** 与 **HD2ModManager** 的标准安装包：
+
+1. **安全与语法检查**：校验 `mod.lua` 首行包含 `-- HD2-Addon: mods/astla/target_overlay_2`，拒绝任何 FFI / 内存读取 / 黑名单 API，并用 `lupa` 校验 Lua 5.1 语法。
+2. **Stingray `.patch_0` 打包**：按官方 `gui_assets.py` / Stingray 归档格式（魔数 `0xF0000011`、Lua 资源类型 `0xA14E8DFA2CD117E2`、零种子 MurmurHash64A）将 `mod.lua` 封入 `Addon/9ba626afa44a3aa3.patch_0`，并生成配套空文件 `.stream` 与 `.gpu_resources`。
+3. **Manifest v1 生成与自检**：写入独立 `Guid`（`f4c82b19-6a3d-4e91-b852-9d71e4c0a32b`，与旧版 v1.3.7 隔离）的 `manifest.json`（`"Include": ["Addon"]`），打包为 `mdl3-v2/dist/Target-Overlay-<VERSION>-MDL3.zip` 并做 ZIP 完整性与 Lua 字节往返校验。
+
+### 每次发版标准步骤
+```powershell
+# 1. 修改 mdl3-v2/mod.lua 中的 VERSION，执行打包（自动读取 VERSION 生成对应 ZIP）
 python mdl3-v2/build.py
+
+# 2. 运行全套离线单元测试（含 ZIP 包结构与载荷往返校验）
 python -m unittest discover -s tests
+
+# 3. 提交推送并发布 GitHub Release
+git add mdl3-v2/ tests/ README.md
+git commit -m "release(v2): Target Overlay <VERSION>"
+git push origin main
+gh release create v<VERSION> mdl3-v2/dist/Target-Overlay-<VERSION>-MDL3.zip --title "Target Overlay v<VERSION> (MDL3)" --notes "..."
 ```

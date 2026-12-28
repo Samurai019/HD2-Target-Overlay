@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.13.1 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.13.2 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.13.1'
+local VERSION = '2.13.2'
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
 local SCAN_LOG_PATH = nil
@@ -102,16 +102,10 @@ local TARGETS = {
     {'il_spawner', 'outpost', '01fe503dcd17847b'},
     {'il_spawner_01', 'outpost', '7842b212984b7120'},
     {'il_encounter_ship_landed', 'outpost', 'f5f3207ca1b3a5d6'},
-    {'il_laser_tower', 'objective', '724dacb8e9096422'},
-    {'il_teslatower', 'objective', '14a5d7e66f994a69'},
-    {'il_monolith', 'objective', '691d6c666bfaccf5'},
-    {'il_crashed_harvester', 'objective', 'fb0af9c18aaefef2'},
     {'il_stratagem_scrambler', 'objective', '1445df29152c9be2'},
-    {'il_scrambler_battery', 'objective', 'bdf743b3686eede4'},
     -- Common side objectives
     {'radar_station_terminal', 'objective', '542a14ba4d755f4e'},
     {'gen_radar_terminal', 'objective', 'e41334adbeaf0d12'},
-    {'colony_relay_lidar', 'objective', '62d2c45a8b9703cc'},
     {'colony_relay_crank', 'objective', 'ea014a7f47052935'},
     {'automated_artillery', 'objective', '4b33e6db50c42a20'},
     {'seaf_drop_off', 'objective', 'a3d5f183f8a2b768'},
