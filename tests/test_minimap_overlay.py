@@ -1,0 +1,235 @@
+import unittest
+from pathlib import Path
+from lupa.luajit21 import LuaRuntime
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / 'mdl3-v2/mod.lua').read_bytes()
+
+
+class MinimapOverlayTests(unittest.TestCase):
+    def setUp(self):
+        self.lua = LuaRuntime(encoding=None, unpack_returned_tuples=True)
+        self.mod = self.lua.execute(b'return assert(loadstring(...))()', SOURCE)
+
+    def test_square_edge_clamp_matches_vanilla_trace(self):
+        st = self.mod[b'_state']
+        compute = self.mod[b'_compute_map_center']
+
+        # 1. Full map (scale=0.560897): center locked to (0, 0) regardless of player pos
+        st[b'scale'] = 0.560897
+        st[b'pan_active'] = False
+        cx, cy, sc = compute(-172.54, 138.23)
+        self.assertAlmostEqual(cx, 0.0, places=2)
+        self.assertAlmostEqual(cy, 0.0, places=2)
+
+        # 2. Mid-transition (scale=0.835057, orig=(-172.54, 138.23))
+        #    Observed center = orig - pan = (-131.12, +131.11)
+        st[b'scale'] = 0.835057
+        cx, cy, _ = compute(-172.54, 138.23)
+        self.assertAlmostEqual(cx, -130.82, delta=1.0)
+        self.assertAlmostEqual(cy, 130.82, delta=1.0)
+
+        # 3. Close zoom pan east to edge (scale=3.0, cursor_x=+391.36, cursor_y=+98.0)
+        #    Observed map center X clamped at +324.69 while Y stays unclamped
+        st[b'scale'] = 3.0
+        st[b'pan_active'] = True
+        st[b'cursor_x'] = 391.36
+        st[b'cursor_y'] = 98.0
+        cx, cy, _ = compute(-172.54, 138.23)
+        self.assertAlmostEqual(cx, 323.97, delta=1.0)
+        self.assertAlmostEqual(cy, 98.0, delta=0.01)
+
+        # 4. Blitz 300m map medium zoom (world_half=301.41, scale=1.5, orig=(-183.32,-159.68))
+        #    Observed center = orig - pan = (-152.75, -152.75)
+        st[b'world_half'] = 301.41
+        st[b'scale'] = 1.5
+        st[b'pan_active'] = False
+        cx, cy, _ = compute(-183.32, -159.68)
+        self.assertAlmostEqual(cx, -152.41, delta=1.0)
+        self.assertAlmostEqual(cy, -152.41, delta=1.0)
+
+    def test_connected_components_merges_fortress_keeps_separate_outposts(self):
+        cluster = self.mod[b'_cluster_points']
+        pts = self.lua.table_from([
+            # Giant Bot Fortress chain (120m across, spaced ~45m apart)
+            self.lua.table_from({b'x': -200.0, b'y': 100.0, b'kind': b'outpost'}),
+            self.lua.table_from({b'x': -160.0, b'y': 120.0, b'kind': b'outpost'}),
+            self.lua.table_from({b'x': -120.0, b'y': 100.0, b'kind': b'outpost'}),
+            # Separate outpost 150m away
+            self.lua.table_from({b'x': 50.0, b'y': 100.0, b'kind': b'outpost'}),
+        ])
+        res = list(cluster(pts, 65.0).values())
+        self.assertEqual(len(res), 2)
+        counts = sorted(int(c[b'count']) for c in res)
+        self.assertEqual(counts, [1, 3])
+
+    def test_classify_map_size_hist_live_samples(self):
+        classify = self.mod[b'_classify_map_size_hist']
+        samples = [
+            # (expected_world_half, 23-bin 20m radial counts from live probe_v2.log)
+            (149.00, [108,286,347,164,270,405,671,643,507,110,72,71,76,65,52,39,46,45,38,22,16,10,11]),
+            (359.64, [60,250,458,506,569,681,610,639,820,1025,1063,1066,1249,1332,1103,800,558,271,209,211,47,5,0]),
+            (398.47, [43,82,139,438,596,332,435,727,893,831,690,718,967,1235,1478,1377,1621,899,502,276,151,31,9]),
+            (398.47, [108,144,199,378,316,545,711,853,931,1079,1070,1120,1409,1654,1329,1404,1394,1170,1072,892,693,452,322]),
+        ]
+        for expected, counts in samples:
+            tbl = self.lua.table_from({i: c for i, c in enumerate(counts)})
+            half, _ = classify(tbl, 20)
+            self.assertAlmostEqual(float(half), expected, places=1)
+
+    def test_clamp_cursor_world_rounded_square(self):
+        clamp_cur = self.mod[b'_clamp_cursor_world']
+        # 301.41m Blitz Full map (scale=0.741525): pure disc r = 200.0 / 0.741525 = 269.71m
+        cx, cy = clamp_cur(500.0, 0.0, 0.741525, 301.41)
+        self.assertAlmostEqual(float(cx), 269.71, delta=0.1)
+        self.assertAlmostEqual(float(cy), 0.0, delta=0.1)
+        # 301.41m Blitz Medium (scale=1.5): rounded square east=285.74m, NE=(246.69, 246.69)
+        cx, cy = clamp_cur(500.0, 0.0, 1.5, 301.41)
+        self.assertAlmostEqual(float(cx), 285.74, delta=0.2)
+        cx, cy = clamp_cur(500.0, 500.0, 1.5, 301.41)
+        self.assertAlmostEqual(float(cx), 246.69, delta=0.2)
+        self.assertAlmostEqual(float(cy), 246.69, delta=0.2)
+
+    def test_destroyed_event_filtering(self):
+        rec = self.mod[b'_record_destroyed']
+        is_dead = self.mod[b'_is_unit_destroyed']
+        st = self.mod[b'_state']
+        st[b'destroyed_units'] = self.lua.table_from({})
+        st[b'destroyed_spots'] = self.lua.table_from({})
+
+        mock_sr = self.lua.eval('{ Unit = { id = function(u) return u end } }')
+        # 1. Ordinary trooper dying 2m from a fabricator must NOT hide the fabricator
+        rec(self.lua.eval('{ unit_id = 999, name = "cyborg_trooper", position = { x = 102.0, y = 50.0 } }'), False)
+        self.assertFalse(bool(is_dead(mock_sr, 1001, 100.0, 50.0, 'outpost')))
+
+        # 2. Fabricator dying hides that fabricator by unit_id AND by 10m position
+        rec(self.lua.eval('{ unit_id = 1001, name = "cyborg_spawner_factory", position = { x = 100.0, y = 50.0 } }'), False)
+        self.assertTrue(bool(is_dead(mock_sr, 1001, 100.0, 50.0, 'outpost')))
+        self.assertTrue(bool(is_dead(mock_sr, 1002, 103.0, 52.0, 'outpost')))
+        # Pickups nearby are never hidden
+        self.assertFalse(bool(is_dead(mock_sr, 1003, 100.0, 50.0, b'credit')))
+
+        # 3. Bughole destroyed hides matching bughole within 8m
+        rec(self.lua.eval('{ unit_id = 2001, position = { x = -80.0, y = 40.0 } }'), True)
+        self.assertTrue(bool(is_dead(mock_sr, 2002, -82.0, 41.0, 'outpost')))
+
+    def test_inspect_unit_meshes_gunship_wreck(self):
+        inspect = self.mod[b'_inspect_unit_meshes']
+        intact_sr = self.lua.eval('''{
+            Unit = {
+                num_meshes = function() return 2 end,
+                mesh = function(_, i) return i == 1 and {v=true, n=1602008936} or {v=true, n=835809559} end,
+            },
+            Mesh = {
+                visibility = function(m) return m.v end,
+                name = function(m) return m.n end,
+            },
+        }''')
+        wreck_sr = self.lua.eval('''{
+            Unit = {
+                num_meshes = function() return 2 end,
+                mesh = function(_, i) return i == 1 and {v=true, n=1273607727} or {v=true, n=-202806836} end,
+            },
+            Mesh = {
+                visibility = function(m) return m.v end,
+                name = function(m) return m.n end,
+            },
+        }''')
+        _, is_wreck_intact = inspect(intact_sr, 1, b'cyborg_gunship_spawner')
+        _, is_wreck_dead = inspect(wreck_sr, 1, b'cyborg_gunship_spawner')
+        self.assertFalse(bool(is_wreck_intact))
+        self.assertTrue(bool(is_wreck_dead))
+
+    def test_generic_mesh_change_auto_hides_objective(self):
+        inspect = self.mod[b'_inspect_unit_meshes']
+        st = self.mod[b'_state']
+        st[b'initial_obj_meshes'] = self.lua.table_from({})
+        st[b'destroyed_units'] = self.lua.table_from({})
+        st[b'mission_time'] = 10.0
+
+        def make_sr(names):
+            tbl_items = ','.join(f'{{v=true, n={n}}}' for n in names)
+            return self.lua.eval(f'''{{
+                Unit = {{
+                    id = function(u) return u end,
+                    num_meshes = function() return {len(names)} end,
+                    mesh = function(_, i) local arr = {{{tbl_items}}}; return arr[i] end,
+                }},
+                Mesh = {{
+                    visibility = function(m) return m.v end,
+                    name = function(m) return m.n end,
+                }},
+            }}''')
+
+        # 1. Record intact baseline for an unknown future objective (4 meshes)
+        _, dead1 = inspect(make_sr([101, 102, 103, 104]), 777, b'unknown_jammer', 10.0, 20.0)
+        self.assertFalse(bool(dead1))
+        # 2. Minor toggle (1 of 4 meshes changed, 75% kept) -> still alive
+        _, dead2 = inspect(make_sr([101, 102, 103, 999]), 777, b'unknown_jammer', 10.0, 20.0)
+        self.assertFalse(bool(dead2))
+        # 3. Destroyed wreck swap (>=50% initial meshes gone) -> auto hidden!
+        _, dead3 = inspect(make_sr([501, 502, 503, 504]), 777, b'unknown_jammer', 10.0, 20.0)
+        self.assertTrue(bool(dead3))
+        self.assertTrue(bool(st[b'destroyed_units'][777]))
+
+    def test_objective_proximity_discovery(self):
+        is_disc = self.mod[b'_is_objective_discovered']
+        st = self.mod[b'_state']
+        st[b'discovered_objs'] = self.lua.table_from({})
+        st[b'options'][b'discover_radius'] = 35
+
+        # Player at 40m (> 35m) -> not discovered yet
+        self.lua.execute('HD2Data = { players = function() return { { position = { x = 160, y = 0 } } } end }')
+        self.assertFalse(bool(is_disc(200.0, 0.0)))
+
+        # Player enters within 35m (at 30m) -> discovered!
+        self.lua.execute('HD2Data = { players = function() return { { position = { x = 170, y = 0 } } } end }')
+        self.assertTrue(bool(is_disc(200.0, 0.0)))
+
+        # Player walks back away -> stays discovered (vanilla blue icon stays revealed)
+        self.lua.execute('HD2Data = { players = function() return { { position = { x = 0, y = 0 } } } end }')
+        self.assertTrue(bool(is_disc(200.0, 0.0)))
+        self.lua.execute('HD2Data = nil')
+
+    def test_mod_options_menu_registration_and_toggles(self):
+        menu_step = self.mod[b'_menu_step']
+        kind_enabled = self.mod[b'_kind_enabled']
+        st = self.mod[b'_state']
+
+        menu = self.lua.eval('''(function()
+            local vals, cbs, reg = {}, {}, {}
+            return {
+                api = 1,
+                reg = reg,
+                register_option = function(id, cfg)
+                    reg[id] = cfg
+                    if vals[id] == nil then vals[id] = cfg.default end
+                    return true
+                end,
+                on_change = function(id, fn) cbs[id] = fn; return true end,
+                get = function(id) return vals[id] end,
+                trigger = function(id, v) vals[id] = v; if cbs[id] then cbs[id](v) end end,
+            }
+        end)()''')
+        menu_step(menu)
+        # Check defaults match legacy mod + new 35m slider
+        self.assertTrue(bool(kind_enabled(b'outpost')))
+        self.assertTrue(bool(kind_enabled(b'objective')))
+        self.assertTrue(bool(kind_enabled(b'credit')))
+        self.assertTrue(bool(kind_enabled(b'blackbox')))
+        self.assertFalse(bool(kind_enabled(b'medal')))
+        self.assertEqual(int(st[b'options'][b'discover_radius']), 35)
+        self.assertFalse(bool(st[b'options'][b'debug_mode']))
+        # Trigger live toggle changes
+        menu[b'trigger'](b'astla.target_overlay.medals', True)
+        menu[b'trigger'](b'astla.target_overlay.credits', False)
+        menu[b'trigger'](b'astla.target_overlay.discover_radius', 25)
+        menu[b'trigger'](b'astla.target_overlay.debug_mode', True)
+        self.assertTrue(bool(kind_enabled(b'medal')))
+        self.assertFalse(bool(kind_enabled(b'credit')))
+        self.assertEqual(int(st[b'options'][b'discover_radius']), 25)
+        self.assertTrue(bool(st[b'options'][b'debug_mode']))
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

@@ -1,5 +1,11 @@
 # HD2 Target Overlay
 
+> **新版发布（适用于当前游戏版本）**：游戏移除内置 LuaJIT / FFI 后，全新重写的 **v2.x（MDL3 纯 Lua 5.1 版，零 FFI / 零内存读取）** 已独立存放在 [`mdl3-v2/`](mdl3-v2/) 目录，请查阅 [mdl3-v2/README.md](mdl3-v2/README.md) 或前往 [Releases](https://github.com/Samurai019/HD2-Target-Overlay/releases) 下载 `Target-Overlay-2.13.1-MDL3.zip`。
+>
+> 下方为旧版 **1.3.7**（基于旧客户端 `1.8.46015.0` 与 LuaJIT FFI）的历史归档说明。
+
+---
+
 《绝地潜兵 2》（Helldivers 2）小地图目标标记 mod。在原版小地图上叠加虫巢、哨站、支线任务、超级货币、勋章和主线黑匣子的位置，帮助玩家寻找目标。
 
 覆盖层随小地图缩放和平移，仅在打开地图时显示，标记可显示在孢子迷雾上方。游戏数据访问为只读，不修改原版发现状态、任务进度、奖励或迷雾。
