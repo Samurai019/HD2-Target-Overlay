@@ -230,6 +230,32 @@ class MinimapOverlayTests(unittest.TestCase):
         self.assertEqual(int(st[b'options'][b'discover_radius']), 25)
         self.assertTrue(bool(st[b'options'][b'debug_mode']))
 
+    def test_mod_manager_zip_package_format(self):
+        import json, struct, zipfile
+        zip_path = ROOT / 'mdl3-v2' / 'dist' / 'Target-Overlay-2.13.1-MDL3.zip'
+        self.assertTrue(zip_path.exists(), f'Missing release zip: {zip_path}')
+        with zipfile.ZipFile(zip_path, 'r') as zf:
+            self.assertIsNone(zf.testzip())
+            names = set(zf.namelist())
+            for req in (
+                'manifest.json',
+                'Addon/9ba626afa44a3aa3.patch_0',
+                'Addon/9ba626afa44a3aa3.patch_0.stream',
+                'Addon/9ba626afa44a3aa3.patch_0.gpu_resources',
+                'README.md',
+            ):
+                self.assertIn(req, names)
+            manifest = json.loads(zf.read('manifest.json').decode('utf-8'))
+            self.assertEqual(manifest['Version'], 1)
+            self.assertNotEqual(manifest['Guid'], 'ad42316a-e57c-4aa6-a4ec-987ce39de584')
+            self.assertEqual(manifest['Options'][0]['Include'], ['Addon'])
+            patch = zf.read('Addon/9ba626afa44a3aa3.patch_0')
+            magic, type_cnt, item_cnt = struct.unpack_from('<III', patch, 0)
+            self.assertEqual((magic, type_cnt, item_cnt), (0xF0000011, 1, 1))
+            src_len, ver = struct.unpack_from('<II', patch, 192)
+            self.assertEqual(ver, 2)
+            self.assertEqual(patch[200 : 200 + src_len], (ROOT / 'mdl3-v2' / 'mod.lua').read_bytes())
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

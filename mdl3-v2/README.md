@@ -26,13 +26,21 @@
 - **HD2 Data Hub** (`0.7.5+`)
 
 ## 安装方法
-1. 从 [Releases](https://github.com/Samurai019/HD2-Target-Overlay/releases) 下载 `Target-Overlay-2.13.1-MDL3.zip`。
-2. 将压缩包内的 `TargetOverlay2` 文件夹解压至：
+
+### 方式一：使用 Mod 管理器导入（推荐，支持 Arsenal / HD2ModManager）
+1. 确保已在管理器中安装并启用 **MDL3 (3.6.0+)** 与 **HD2 Data Hub (0.7.5+)**。
+2. 从 [Releases](https://github.com/Samurai019/HD2-Target-Overlay/releases) 下载 `Target-Overlay-2.13.1-MDL3.zip`。
+3. 直接将该 ZIP 导入 **Arsenal** 或 **HD2ModManager**，勾选 `Target Overlay 2.13.1` 选项。
+4. **注意部署顺序**：请确保 **MDL3.6 位于最高优先级（最后部署）**，然后点击 Deploy 并启动游戏。
+5. 若之前手动放过散装版 `Mods\TargetOverlay2\mod.lua`，请先删除或关闭，避免重复加载。
+
+### 方式二：手动作为实时 LUA MOD 安装（开发者/热重载）
+1. 将本仓库中的 `mdl3-v2/mod.lua` 复制到：
    ```text
-   %LOCALAPPDATA%\MDL\Helldivers2\Mods\
+   %LOCALAPPDATA%\MDL\Helldivers2\Mods\TargetOverlay2\mod.lua
    ```
-   确认最终路径为 `%LOCALAPPDATA%\MDL\Helldivers2\Mods\TargetOverlay2\mod.lua`。
-3. 启动游戏，按 `ESC` → `MDL3` → 在 **实时 LUA MOD** 中勾选启用 `Target Overlay`。
+   （若使用 MDL3.6 新版默认路径，也可放到 `C:\ProgramData\MDL\Helldivers2\Mods\TargetOverlay2\mod.lua`。）
+2. 启动游戏，按 `ESC` → `MDL3` → 在 **实时 LUA MOD** 中勾选启用 `Target Overlay`。
 
 ## 快捷键与推荐设置
 - `[` / `]`：全图下手动微调地图半径（每次 ±5 米）

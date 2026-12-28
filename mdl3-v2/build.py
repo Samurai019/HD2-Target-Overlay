@@ -1,15 +1,25 @@
 """Release packager for Target Overlay 2.x (MDL3 Pure PUC Lua 5.1 edition).
 
-Performs static safety checks (zero FFI, zero blacklisted Stingray APIs) and
-produces a ready-to-install ZIP archive in mdl3-v2/dist/.
+Performs static safety checks (zero FFI, zero blacklisted Stingray APIs),
+validates Lua syntax, packs mod.lua into a Stingray 9ba626afa44a3aa3.patch_0
+archive, and produces a mod-manager-importable ZIP (Arsenal & HD2ModManager,
+Manifest v1) in mdl3-v2/dist/.
 """
-from pathlib import Path
+import hashlib
+import json
 import re
+import struct
 import zipfile
+from pathlib import Path
 
 V2_ROOT = Path(__file__).resolve().parent
 SRC = V2_ROOT / 'mod.lua'
+README_SRC = V2_ROOT / 'README.md'
 DIST = V2_ROOT / 'dist'
+
+ARCHIVE_NAME = '9ba626afa44a3aa3.patch_0'
+LUA_TYPE = 0xA14E8DFA2CD117E2
+V2_GUID = 'f4c82b19-6a3d-4e91-b852-9d71e4c0a32b'
 
 FORBIDDEN_TOKENS = (
     "require('ffi')",
@@ -23,39 +33,71 @@ FORBIDDEN_TOKENS = (
     'Unit.box',
 )
 
-README_TEXT = """Target Overlay {version} (MDL3 纯 Lua 5.1 版)
-================================================
-纯 PUC Lua 5.1 + MDL3.gui + HD2Data，零 FFI，零内存读取。
 
-【安装方法】
-1. 确保已安装 MDL3 (3.6+) 与 HD2 Data Hub (0.7.5+)。
-2. 将压缩包内的 TargetOverlay2 文件夹解压到：
-   %LOCALAPPDATA%\\MDL\\Helldivers2\\Mods\\
-   最终路径应为：
-   %LOCALAPPDATA%\\MDL\\Helldivers2\\Mods\\TargetOverlay2\\mod.lua
-3. 启动游戏后按 ESC -> MDL3 -> 实时 LUA MOD 中勾选启用 Target Overlay 即可。
-
-【主要功能】
-- 全图实时标记：虫穴 / 机器人构筑者 / 光能者飞船（红六边形）、追踪虫巢穴（红八角星）、
-  未发现支线任务（白方块）、超级货币（亮青蓝三角）、黑匣子（黄斜方块）、勋章（金圆圈）。
-- 原版小地图体验同步：站/蹲/趴全姿态开关自动跟随、三档缩放、右键拖动、边缘卡死、
-  自动识别不同地图尺寸（400m / 360m / 333m / 300m / 280m / 150m）。
-- 智能动态清理：摧毁虫穴/构筑者/废墟建筑自动移除；任意潜兵靠近支线 35 米内自动隐藏白框，
-  让位给原版官方蓝色图标。
-- 三档按需重绘性能优化：全图/静止 0 Hz，走动 15 Hz，缩放/拖动满帧丝滑。
-- ESC -> MDL3 -> MOD 设置 -> Target Overlay 内可自定义全部开关与调试模式（默认关闭）。
-
-【快捷键与建议设置】
-- [ / ] ：全图下手动微调地图半径（每次 ±5 米）
-- 0     ：重置为自动识别的地图半径
-- 推荐游戏设置：鼠标地图灵敏度 1.00，鼠标平滑 开启，鼠标加速 0.00。
-"""
+def resource_hash(name: str) -> int:
+    """Seed-zero MurmurHash64A of a Stingray resource name."""
+    data = name.encode('utf-8')
+    mask, mix = (1 << 64) - 1, 0xC6A4A7935BD1E995
+    value = (len(data) * mix) & mask
+    end = (len(data) // 8) * 8
+    for (word,) in struct.iter_unpack('<Q', data[:end]):
+        word = (word * mix) & mask
+        word ^= word >> 47
+        value = ((value ^ ((word * mix) & mask)) * mix) & mask
+    if data[end:]:
+        value = ((value ^ int.from_bytes(data[end:], 'little')) * mix) & mask
+    value ^= value >> 47
+    value = (value * mix) & mask
+    return value ^ (value >> 47)
 
 
-def main():
+def pack_lua_patch(addon_name: str, source: bytes) -> bytes:
+    """Pack a single HD2-Addon Lua resource into a Stingray .patch_0 archive."""
+    payload = struct.pack('<II', len(source), 2) + source
+    offset = 192  # (72 header + 32*1 type row + 80*1 item row) aligned to 16
+    total = (offset + len(payload) + 15) & ~15
+    data = bytearray(total)
+    struct.pack_into('<III20sQQ24s', data, 0, 0xF0000011, 1, 1, b'', total, 0, b'')
+    struct.pack_into('<IIQIIII', data, 72, 0, 0, LUA_TYPE, 1, 0, 16, 16)
+    struct.pack_into(
+        '<7Q6I',
+        data,
+        104,
+        resource_hash(addon_name),
+        LUA_TYPE,
+        offset,
+        0,
+        0,
+        0,
+        0,
+        len(payload),
+        0,
+        0,
+        16,
+        16,
+        0,
+    )
+    data[offset : offset + len(payload)] = payload
+    return bytes(data)
+
+
+def validate_lua_syntax(source: bytes) -> None:
+    """Verify Lua 5.1 syntax using lupa if installed."""
+    try:
+        from lupa.luajit21 import LuaRuntime
+    except ImportError:
+        return
+    lua = LuaRuntime(encoding=None)
+    lua.execute(b'assert(loadstring(...))', source)
+
+
+def build_package() -> Path:
     code = SRC.read_text(encoding='utf-8')
-    if not code.startswith('-- HD2-Addon:'):
-        raise SystemExit('ERROR: mod.lua must start with -- HD2-Addon:')
+    first_line = code.splitlines()[0].strip() if code else ''
+    if not first_line.startswith('-- HD2-Addon: '):
+        raise SystemExit('ERROR: mod.lua first line must be "-- HD2-Addon: mods/..."')
+    addon_name = first_line[len('-- HD2-Addon: ') :].strip()
+
     for tok in FORBIDDEN_TOKENS:
         if tok in code:
             raise SystemExit(f'ERROR: forbidden token found in {SRC.name}: {tok}')
@@ -65,12 +107,59 @@ def main():
         raise SystemExit('ERROR: VERSION constant not found')
     version = m.group(1)
 
+    source = code.encode('utf-8')
+    validate_lua_syntax(source)
+    patch_bytes = pack_lua_patch(addon_name, source)
+
+    title = f'Target Overlay {version} (MDL3)'
+    description = (
+        'Pure PUC Lua 5.1 minimap target overlay for MDL3 (3.6+) + HD2 Data Hub (0.7.5+). '
+        'Zero FFI, zero memory reads. Marks outposts, stalker lairs, undiscovered side objectives, '
+        'super credits, black boxes, and optional medals with vanilla minimap zoom/pan physics '
+        'and smart auto-cleanup. Place MDL3.6 at highest priority (last deployed).'
+    )
+    manifest = {
+        'Version': 1,
+        'Guid': V2_GUID,
+        'Name': title,
+        'Description': description,
+        'Options': [
+            {
+                'Name': f'Target Overlay {version}',
+                'Description': description,
+                'Include': ['Addon'],
+            }
+        ],
+    }
+
     DIST.mkdir(parents=True, exist_ok=True)
     out_zip = DIST / f'Target-Overlay-{version}-MDL3.zip'
     with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr('TargetOverlay2/mod.lua', code.encode('utf-8'))
-        zf.writestr('README.txt', README_TEXT.format(version=version).encode('utf-8'))
-    print(f'Built {out_zip} ({out_zip.stat().st_size} bytes)')
+        zf.writestr('manifest.json', json.dumps(manifest, indent=2, ensure_ascii=False).encode('utf-8'))
+        zf.writestr(f'Addon/{ARCHIVE_NAME}', patch_bytes)
+        zf.writestr(f'Addon/{ARCHIVE_NAME}.stream', b'')
+        zf.writestr(f'Addon/{ARCHIVE_NAME}.gpu_resources', b'')
+        if README_SRC.exists():
+            zf.writestr('README.md', README_SRC.read_bytes())
+
+    # Round-trip integrity verification
+    with zipfile.ZipFile(out_zip, 'r') as zf:
+        if zf.testzip() is not None:
+            raise SystemExit('ERROR: zip integrity check failed')
+        parsed = json.loads(zf.read('manifest.json').decode('utf-8'))
+        assert parsed['Version'] == 1 and parsed['Guid'] == V2_GUID
+        raw_patch = zf.read(f'Addon/{ARCHIVE_NAME}')
+        src_len, ver = struct.unpack_from('<II', raw_patch, 192)
+        assert ver == 2 and raw_patch[200 : 200 + src_len] == source
+
+    sha = hashlib.sha256(out_zip.read_bytes()).hexdigest()
+    print(f'Built {out_zip} ({out_zip.stat().st_size} bytes, addon={addon_name})')
+    print(f'SHA256={sha}')
+    return out_zip
+
+
+def main():
+    build_package()
 
 
 if __name__ == '__main__':
