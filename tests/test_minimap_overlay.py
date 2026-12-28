@@ -69,8 +69,8 @@ class MinimapOverlayTests(unittest.TestCase):
             # (expected_world_half, 23-bin 20m radial counts from live probe_v2.log)
             (149.00, [108,286,347,164,270,405,671,643,507,110,72,71,76,65,52,39,46,45,38,22,16,10,11]),
             (359.64, [60,250,458,506,569,681,610,639,820,1025,1063,1066,1249,1332,1103,800,558,271,209,211,47,5,0]),
-            (398.47, [43,82,139,438,596,332,435,727,893,831,690,718,967,1235,1478,1377,1621,899,502,276,151,31,9]),
-            (398.47, [108,144,199,378,316,545,711,853,931,1079,1070,1120,1409,1654,1329,1404,1394,1170,1072,892,693,452,322]),
+            (399.36, [43,82,139,438,596,332,435,727,893,831,690,718,967,1235,1478,1377,1621,899,502,276,151,31,9]),
+            (399.36, [108,144,199,378,316,545,711,853,931,1079,1070,1120,1409,1654,1329,1404,1394,1170,1072,892,693,452,322]),
         ]
         for expected, counts in samples:
             tbl = self.lua.table_from({i: c for i, c in enumerate(counts)})
@@ -79,16 +79,16 @@ class MinimapOverlayTests(unittest.TestCase):
 
     def test_clamp_cursor_world_rounded_square(self):
         clamp_cur = self.mod[b'_clamp_cursor_world']
-        # 301.41m Blitz Full map (scale=0.741525): pure disc r = 200.0 / 0.741525 = 269.71m
-        cx, cy = clamp_cur(500.0, 0.0, 0.741525, 301.41)
-        self.assertAlmostEqual(float(cx), 269.71, delta=0.1)
+        # 301.41m Blitz Full map (scale=0.743174): pure disc r = 200.0 / 0.743174 = 269.12m
+        cx, cy = clamp_cur(500.0, 0.0, 0.743174, 301.41)
+        self.assertAlmostEqual(float(cx), 269.12, delta=0.1)
         self.assertAlmostEqual(float(cy), 0.0, delta=0.1)
-        # 301.41m Blitz Medium (scale=1.5): rounded square east=285.74m, NE=(246.69, 246.69)
+        # 301.41m Blitz Medium (scale=1.5): rounded square east=285.41m, NE=(246.36, 246.36)
         cx, cy = clamp_cur(500.0, 0.0, 1.5, 301.41)
-        self.assertAlmostEqual(float(cx), 285.74, delta=0.2)
+        self.assertAlmostEqual(float(cx), 285.41, delta=0.2)
         cx, cy = clamp_cur(500.0, 500.0, 1.5, 301.41)
-        self.assertAlmostEqual(float(cx), 246.69, delta=0.2)
-        self.assertAlmostEqual(float(cy), 246.69, delta=0.2)
+        self.assertAlmostEqual(float(cx), 246.36, delta=0.2)
+        self.assertAlmostEqual(float(cy), 246.36, delta=0.2)
 
     def test_destroyed_event_filtering(self):
         rec = self.mod[b'_record_destroyed']

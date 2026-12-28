@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.14.0 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.14.1 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.14.0'
+local VERSION = '2.14.1'
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
 local SCAN_LOG_PATH = nil
@@ -33,18 +33,18 @@ local OUTPOST_CLUSTER_RADIUS = 3.0 -- per-spawner exact mode (dedup overlapping 
 local NODE_INTERACT = 'e4a4586d'
 local NODE_BLACKBOX = '3c9e8cfd'
 
--- Exact 1080p MDL3.gui reference geometry (verified against alignment-1.1.6)
+-- Exact 1080p MDL3.gui reference geometry (verified against native minimap presenter)
 local MAP_OFFSET_RIGHT = 248.0
 local MAP_CY = 816.0
-local MAP_RADIUS = 223.5
-local MAP_WORLD_HALF = 398.47
+local MAP_RADIUS = 224.0
+local MAP_WORLD_HALF = 399.36
 local MAP_360_HALF = 359.64
 local MAP_CITY_HALF = 350.00
 local MAP_333_HALF = 333.00
 local MAP_300_HALF = 301.41
 local MAP_280_HALF = 281.99
 local MAP_150_HALF = 149.00
-local MAP_PRESETS = {398.47, 359.64, 350.00, 333.00, 301.41, 281.99, 149.00}
+local MAP_PRESETS = {399.36, 359.64, 350.00, 333.00, 301.41, 281.99, 149.00}
 -- Verified high-frequency Mega-City street/building hashes (absent on wilderness maps)
 local CITY_SIGNATURE_HASHES = {
     '68d8727c38c686ab',
@@ -54,13 +54,16 @@ local CITY_SIGNATURE_HASHES = {
 }
 -- Universal playable-area 1-mesh gameplay prop (strictly bounded inside playable circle across factions)
 local PLAYABLE_RULER_HASH = 'be100e137a1b7672'
-local CURSOR_DISC_RADIUS = 200.0 -- verified: 223.5 - 23.5 = 200.0px
+local CURSOR_DISC_RADIUS = 200.0 -- exact native: 448.0 * 0.5 - 24.0 = 200.0px
 
--- Exact 3 vanilla zoom scales
+-- Exact 3 vanilla zoom scales & 2-stage pan pipeline (mouse_smoothing_frames + pan_speed ramp)
 local ZOOM_SCALES = {0.560897, 1.500000, 3.000000}
 local ZOOM_ANIM_TIME = 0.35
-local PAN_GAIN_AT_UNIT_SCALE = 0.355 -- calibrated for Map Sensitivity 1.00, Mouse Smoothing ON
-local PAN_SMOOTH_TAU = 0.022         -- matches vanilla Mouse Smoothing (~22ms), no deadzone
+local PAN_GAIN_AT_UNIT_SCALE = 0.355 -- calibrated for mouse_sens=0.07, map_sens=1.00, Mouse Smoothing ON
+local PAN_SMOOTH_TAU = 0.022         -- visual cursor smoothing
+local MOUSE_SMOOTH_FRAMES = 4        -- native mouse_smoothing_frames moving average
+local PAN_RAMP_ACCEL = 3000.0        -- native +0x150 pan_speed accel (px/s^2)
+local PAN_RAMP_MAX = 500.0           -- native +0x150 pan_speed cap (px/s)
 
 local TARGETS = {
     -- Pickups
@@ -208,6 +211,10 @@ local state = {
     cursor_target_x = 0,
     cursor_target_y = 0,
     rmb_was_down = false,
+    pan_speed = 0,
+    mouse_ring_x = {},
+    mouse_ring_y = {},
+    mouse_ring_idx = 0,
     in_mission = false,
     map_open = false,
     markers = {},
@@ -242,7 +249,8 @@ end
 
 local function smoothstep(t)
     t = clamp(t, 0, 1)
-    return t * t * (3 - 2 * t)
+    -- Exact native quintic smootherstep: t^3 * (6t^2 - 15t + 10)
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 end
 
 local function v3_xyz(sr, v)
@@ -1240,7 +1248,29 @@ local function effective_pan_gain(sc)
     return PAN_GAIN_AT_UNIT_SCALE * (ms / 7.0) * (mps / 100.0) / sc
 end
 
-local function poll_map_inputs(sr, px_world, py_world)
+local function reset_mouse_smoothing()
+    state.pan_speed = 0
+    state.mouse_ring_x = {}
+    state.mouse_ring_y = {}
+    state.mouse_ring_idx = 0
+end
+
+local function smooth_mouse_delta(dx, dy)
+    local n = MOUSE_SMOOTH_FRAMES
+    local idx = (state.mouse_ring_idx % n) + 1
+    state.mouse_ring_idx = idx
+    state.mouse_ring_x[idx] = dx
+    state.mouse_ring_y[idx] = dy
+    local sx, sy = 0, 0
+    for i = 1, n do
+        sx = sx + (state.mouse_ring_x[i] or 0)
+        sy = sy + (state.mouse_ring_y[i] or 0)
+    end
+    return sx / n, sy / n
+end
+
+local function poll_map_inputs(sr, px_world, py_world, step)
+    step = step or 0.016
     init_inputs(sr)
     local changed = false
     local M = sr and sr.Mouse
@@ -1275,30 +1305,42 @@ local function poll_map_inputs(sr, px_world, py_world)
         end
 
         if rmb then
-            if not state.rmb_was_down and not state.pan_active then
+            if not state.pan_active then
                 state.cursor_x = px_world or 0
                 state.cursor_y = py_world or 0
                 state.cursor_target_x = state.cursor_x
                 state.cursor_target_y = state.cursor_y
                 state.pan_active = true
+                reset_mouse_smoothing()
                 changed = true
-            elseif state.rmb_was_down and state.m_delta_idx ~= nil and type(M.axis) == 'function' then
-                -- Skip first frame of RMB press to avoid camera-look residual mouse delta
+            end
+            local raw_dx, raw_dy = 0, 0
+            if state.m_delta_idx ~= nil and type(M.axis) == 'function' then
                 local ok, v = pcall(M.axis, state.m_delta_idx)
                 if ok and v ~= nil then
                     local dx, dy = v3_xyz(sr, v)
-                    if dx ~= nil and (math.abs(dx) > 0.01 or math.abs(dy) > 0.01) then
-                        local sc = state.scale
-                        local gain = effective_pan_gain(sc)
-                        local nx = state.cursor_target_x + dx * gain
-                        local ny = state.cursor_target_y - dy * gain
-                        nx, ny = clamp_cursor_world(nx, ny, sc, state.world_half)
-                        state.cursor_target_x = nx
-                        state.cursor_target_y = ny
-                        changed = true
+                    if dx ~= nil and dy ~= nil then
+                        raw_dx, raw_dy = dx, dy
                     end
                 end
             end
+            local sm_x, sm_y = smooth_mouse_delta(raw_dx, raw_dy)
+            if math.abs(sm_x) > 0.005 or math.abs(sm_y) > 0.005 then
+                state.pan_speed = math.min(PAN_RAMP_MAX, (state.pan_speed or 0) + PAN_RAMP_ACCEL * step)
+                local ramp = state.pan_speed / PAN_RAMP_MAX
+                local sc = state.scale
+                local gain = effective_pan_gain(sc) * ramp
+                local nx = state.cursor_target_x + sm_x * gain
+                local ny = state.cursor_target_y - sm_y * gain
+                nx, ny = clamp_cursor_world(nx, ny, sc, state.world_half)
+                state.cursor_target_x = nx
+                state.cursor_target_y = ny
+                changed = true
+            else
+                state.pan_speed = 0
+            end
+        elseif state.rmb_was_down then
+            reset_mouse_smoothing()
         end
         state.rmb_was_down = rmb
     end
@@ -1662,7 +1704,7 @@ function mod.on_update(ctx, dt)
             state.draw_accum = WALK_REDRAW_INTERVAL
             state.dirty = true
         end
-        poll_map_inputs(sr, px, py)
+        poll_map_inputs(sr, px, py, step)
         if state.pan_active then
             local tx, ty = clamp_cursor_world(state.cursor_target_x, state.cursor_target_y, state.scale, state.world_half)
             state.cursor_target_x, state.cursor_target_y = tx, ty

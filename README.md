@@ -1,6 +1,6 @@
 # HD2 Target Overlay
 
-> **新版发布（适用于当前游戏版本）**：游戏移除内置 LuaJIT / FFI 后，全新重写的 **v2.x（MDL3 纯 Lua 5.1 版，零 FFI / 零内存读取）** 已独立存放在 [`mdl3-v2/`](mdl3-v2/) 目录，请查阅 [mdl3-v2/README.md](mdl3-v2/README.md) 或前往 [Releases](https://github.com/Samurai019/HD2-Target-Overlay/releases) 下载 `Target-Overlay-2.14.0-MDL3.zip`。
+> **新版发布（适用于当前游戏版本）**：游戏移除内置 LuaJIT / FFI 后，全新重写的 **v2.x（MDL3 纯 Lua 5.1 版，零 FFI / 零内存读取）** 已独立存放在 [`mdl3-v2/`](mdl3-v2/) 目录，请查阅 [mdl3-v2/README.md](mdl3-v2/README.md) 或前往 [Releases](https://github.com/Samurai019/HD2-Target-Overlay/releases) 下载 `Target-Overlay-2.14.1-MDL3.zip`。
 >
 > 下方为旧版 **1.3.7**（基于旧客户端 `1.8.46015.0` 与 LuaJIT FFI）的历史归档说明。
 
