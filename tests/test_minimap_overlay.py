@@ -77,6 +77,19 @@ class MinimapOverlayTests(unittest.TestCase):
             half, _ = classify(tbl, 20)
             self.assertAlmostEqual(float(half), expected, places=1)
 
+    def test_classify_holo_radius_live_samples(self):
+        classify_holo = self.mod[b'_classify_holo_radius']
+        self.assertAlmostEqual(float(classify_holo(0.320)), 149.00, places=1)
+        self.assertAlmostEqual(float(classify_holo(0.502)), 225.28, places=1)
+        self.assertAlmostEqual(float(classify_holo(0.635)), 225.28, places=1)
+        self.assertAlmostEqual(float(classify_holo(0.840)), 281.99, places=1)
+        self.assertAlmostEqual(float(classify_holo(0.950)), 301.41, places=1)
+        self.assertAlmostEqual(float(classify_holo(1.070)), 333.00, places=1)
+        self.assertAlmostEqual(float(classify_holo(1.160)), 350.00, places=1)
+        self.assertAlmostEqual(float(classify_holo(1.205)), 399.36, places=1)
+        self.assertAlmostEqual(float(classify_holo(2.045 / 1.70)), 399.36, places=1)
+        self.assertIsNone(classify_holo(0.0))
+
     def test_clamp_cursor_world_rounded_square(self):
         clamp_cur = self.mod[b'_clamp_cursor_world']
         # 301.41m Blitz Full map (scale=0.743174): pure disc r = 200.0 / 0.743174 = 269.12m

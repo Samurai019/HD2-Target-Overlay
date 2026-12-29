@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.14.5 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.0 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.14.5'
+local VERSION = '2.15.0'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -58,6 +58,10 @@ local CITY_SIGNATURE_HASHES = {
 }
 -- Universal playable-area 1-mesh gameplay prop (strictly bounded inside playable circle across factions)
 local PLAYABLE_RULER_HASH = 'be100e137a1b7672'
+-- Super Destroyer hologram table center anchor; z<20.50 = Drop-Zone Selection (1.0x),
+-- z>=20.50 = Loadout / SOS zoomed-in (1.693x). Normalizing span/2 by zoom yields exact map radius.
+local SHIP_HOLO_ANCHOR_HASH = '4bacf7ef893546f9'
+local SHIP_HOLO_LOADOUT_ZOOM = 1.70
 local CURSOR_DISC_RADIUS = 200.0 -- exact native: 448.0 * 0.5 - 24.0 = 200.0px
 
 -- Exact 3 vanilla zoom scales & 2-stage pan pipeline (mouse_smoothing_frames + pan_speed ramp)
@@ -223,6 +227,12 @@ local state = {
     preset_idx = 1,
     manual_size = false,
     size_detected = false,
+    holo_accum = 0,
+    holo_norm_r = nil,
+    holo_cnt = 0,
+    holo_zoomed = false,
+    holo_est_half = nil,
+    world_est_half = nil,
     mission_time = 0,
     max_extent = 0,
     zoom_tier = 2, -- vanilla starts at Medium (1.500000) on fresh mission
@@ -886,9 +896,10 @@ local function write_scan_log(raw_hits)
         table.sort(parts)
         m_info = ' | m={' .. table.concat(parts, ',') .. '}'
     end
-    f:write(string.format('# TargetOverlay %s | ts=%s | half=%.2f(e%d,rc%d,gp%d/%d) mode=%s | T%d(sc=%.3f) pan=%s | pl=(%.1f,%.1f) cur=(%.1f,%.1f) | hits=%d%s\n',
+    f:write(string.format('# TargetOverlay %s | ts=%s | half=%.2f(e%d,rc%d,gp%d/%d,hn=%.3f/%d/%s) mode=%s | T%d(sc=%.3f) pan=%s | pl=(%.1f,%.1f) cur=(%.1f,%.1f) | hits=%d%s\n',
         VERSION, os.date('%Y-%m-%d %H:%M:%S'), state.world_half or 0, state.last_edge or 0, state.ruler_cnt or 0,
         math.floor((state.gp6_max or 0) + 0.5), state.gp6_cnt or 0,
+        state.holo_norm_r or 0, state.holo_cnt or 0, state.holo_zoomed and 'Z' or 'U',
         tostring(state.mission_mode or '?'),
         state.zoom_tier or 0, state.scale or 0, tostring(state.pan_active),
         px, py, state.cursor_x or 0, state.cursor_y or 0, #raw_hits, m_info))
@@ -1159,6 +1170,92 @@ local function is_mega_city_world(sr, world)
     return hits >= 3
 end
 
+local function classify_holo_radius(norm_r)
+    -- Verified against live Super Destroyer hologram dumps (both unzoomed 1.0x and loadout-zoomed 1.693x):
+    --   150m Eradicate -> 0.320m | 200m Defense -> 0.502m | N1 Small (225m) -> 0.635m |
+    --   350m Mega-City -> 1.160m | 400m Wilderness -> 1.205m (unzoomed) / 1.208m (zoomed).
+    if type(norm_r) ~= 'number' or norm_r <= 0.10 then return nil end
+    if norm_r < 0.45 then return MAP_150_HALF
+    elseif norm_r < 0.78 then return MAP_225_HALF
+    elseif norm_r < 0.90 then return MAP_280_HALF
+    elseif norm_r < 1.02 then return MAP_300_HALF
+    elseif norm_r < 1.12 then return MAP_333_HALF
+    elseif norm_r < 1.18 then return MAP_CITY_HALF
+    else return MAP_WORLD_HALF end
+end
+
+local function scan_ship_hologram(sr, world)
+    if not sr.IdString64 or type(sr.IdString64.from_hex) ~= 'function'
+        or type(sr.World.units_by_resource) ~= 'function'
+        or type(sr.World.units) ~= 'function'
+        or type(sr.Unit.num_scene_graph_items) ~= 'function' then
+        return
+    end
+    local ok_id, id64 = pcall(sr.IdString64.from_hex, SHIP_HOLO_ANCHOR_HASH)
+    if not ok_id or id64 == nil then return end
+    local ok_a, anchors = pcall(sr.World.units_by_resource, world, id64)
+    if not ok_a or type(anchors) ~= 'table' then return end
+    local ax, ay, az = nil, nil, nil
+    for _, u in pairs(anchors) do
+        local ok_al, alive = pcall(sr.Unit.alive, u)
+        if ok_al and alive then
+            local ok_n, ncnt = pcall(sr.Unit.num_scene_graph_items, u)
+            if ok_n and type(ncnt) == 'number' and ncnt >= 1 then
+                local ok_p, p = pcall(sr.Unit.world_position, u, 1)
+                if ok_p and p ~= nil then
+                    local x, y, z = v3_xyz(sr, p)
+                    if x ~= nil then ax, ay, az = x, y, z; break end
+                end
+            end
+        end
+    end
+    if ax == nil then return end
+
+    local zoomed = (az >= 20.50)
+    local zoom = zoomed and SHIP_HOLO_LOADOUT_ZOOM or 1.0
+    local max_box_r = zoomed and 2.80 or 1.60
+
+    local ok_wu, wunits = pcall(sr.World.units, world)
+    if not ok_wu or type(wunits) ~= 'table' then return end
+    local cnt = 0
+    local minx, maxx, miny, maxy = 1e9, -1e9, 1e9, -1e9
+    local lim = math.min(#wunits, 12000)
+    for i = 1, lim do
+        local u = wunits[i]
+        local ok_al, alive = pcall(sr.Unit.alive, u)
+        if ok_al and alive then
+            local ok_n, ncnt = pcall(sr.Unit.num_scene_graph_items, u)
+            if ok_n and type(ncnt) == 'number' and ncnt >= 1 then
+                local ok_p, p = pcall(sr.Unit.world_position, u, 1)
+                if ok_p and p ~= nil then
+                    local x, y, z = v3_xyz(sr, p)
+                    if x ~= nil and math.abs(z - az) < 0.25
+                        and not (math.abs(x) < 0.02 and math.abs(y - 15.50) < 0.02) then
+                        local dx, dy = x - ax, y - ay
+                        local r = math.sqrt(dx * dx + dy * dy)
+                        if r >= 0.05 and r <= max_box_r then
+                            cnt = cnt + 1
+                            if x < minx then minx = x end
+                            if x > maxx then maxx = x end
+                            if y < miny then miny = y end
+                            if y > maxy then maxy = y end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if cnt >= 15 and maxx > minx and maxy > miny then
+        local span_r = math.max(maxx - minx, maxy - miny) * 0.5
+        local norm_r = span_r / zoom
+        if norm_r >= 0.15 and norm_r <= 1.60 then
+            state.holo_norm_r = norm_r
+            state.holo_cnt = cnt
+            state.holo_zoomed = zoomed
+        end
+    end
+end
+
 local function detect_map_size_from_world(sr, world)
     if state.manual_size then return end
     local function apply_half(half, edge)
@@ -1174,29 +1271,30 @@ local function detect_map_size_from_world(sr, world)
         end
     end
 
-    -- Priority 1: Authoritative HD2Data mission mode & difficulty (Horde = 149m, Blitz = 301.4m, Diff 1 = 225.28m)
+    -- Evaluate zoom-normalized ship hologram pre-detection (works on Drop-Zone AND Loadout/SOS)
+    local holo_half, holo_edge = nil, nil
+    if type(state.holo_norm_r) == 'number' and state.holo_norm_r > 0.15 then
+        holo_half = classify_holo_radius(state.holo_norm_r)
+        holo_edge = math.floor(state.holo_norm_r * 100 + 0.5)
+    end
+    state.holo_est_half = holo_half
+
+    -- Evaluate in-mission world detector (Horde/Blitz -> Mega-City -> Ruler -> 10m Annulus Density)
+    local world_half_est, world_edge = nil, 0
     local m = mission_meta_hub()
     local mode = state.mission_mode or (m and type(m.mode) == 'string' and m.mode) or nil
     local diff = (m and tonumber(m.difficulty)) or nil
     if mode == 'Horde' then
-        apply_half(MAP_150_HALF, 150)
-        return
+        world_half_est, world_edge = MAP_150_HALF, 150
     elseif mode == 'Blitz' then
-        apply_half(MAP_300_HALF, 300)
-        return
+        world_half_est, world_edge = MAP_300_HALF, 300
     elseif diff == 1 then
-        apply_half(MAP_225_HALF, 225)
-        return
+        world_half_est, world_edge = MAP_225_HALF, 225
+    elseif is_mega_city_world(sr, world) then
+        world_half_est, world_edge = MAP_CITY_HALF, 350
     end
 
-    -- Priority 2: Mega-City signature (700m diameter = 350m radius, verified on hologram & live pan)
-    if is_mega_city_world(sr, world) then
-        apply_half(MAP_CITY_HALF, 350)
-        return
-    end
-
-    -- Priority 3: Universal playable-area ruler hash (immune to outer decorative walls/factories)
-    if sr.IdString64 and type(sr.IdString64.from_hex) == 'function'
+    if world_half_est == nil and sr.IdString64 and type(sr.IdString64.from_hex) == 'function'
         and type(sr.World.units_by_resource) == 'function' then
         local ok_id, id64 = pcall(sr.IdString64.from_hex, PLAYABLE_RULER_HASH)
         if ok_id and id64 ~= nil then
@@ -1218,9 +1316,6 @@ local function detect_map_size_from_world(sr, world)
                 end
                 state.ruler_cnt = cnt
                 if cnt >= 5 then
-                    -- Empirically verified across factions:
-                    --   N1 Trivial (215m Commando / 235.5m Standard) -> <220m (incl. central-only POI);
-                    --   Blitz (301.4m) -> 308.9m; Mega-Factory (333m) -> 327.1m; 400m Wilderness -> 367.4~367.6m.
                     local half
                     if max_r < 220 then half = MAP_225_HALF
                     elseif max_r < 285 then half = MAP_280_HALF
@@ -1228,55 +1323,63 @@ local function detect_map_size_from_world(sr, world)
                     elseif max_r < 336 then half = MAP_333_HALF
                     elseif max_r < 355 then half = MAP_CITY_HALF
                     else half = MAP_WORLD_HALF end
-                    apply_half(half, max_r)
-                    return
+                    world_half_est, world_edge = half, max_r
                 end
             end
         end
     end
 
-    -- Priority 4: 10m annulus unit-density falloff
-    if type(sr.World.units) ~= 'function' or type(sr.Unit.num_scene_graph_items) ~= 'function' then
-        return
-    end
-    local ok_wu, wunits = pcall(sr.World.units, world)
-    if not ok_wu or type(wunits) ~= 'table' or #wunits < 200 then return end
-    local step_m = 10
-    local max_b = math.floor(460 / step_m) - 1
-    local bins = {}
-    for b = 0, max_b do bins[b] = 0 end
-    local gp6_max, gp6_cnt = 0, 0
-    local lim = math.min(#wunits, 45000)
-    for i = 1, lim do
-        local u = wunits[i]
-        local ok_a, alive = pcall(sr.Unit.alive, u)
-        if ok_a and alive then
-            local ok_n, cnt = pcall(sr.Unit.num_scene_graph_items, u)
-            if ok_n and type(cnt) == 'number' and cnt >= 1 then
-                local ok_p, p = pcall(sr.Unit.world_position, u, 1)
-                if ok_p and p ~= nil then
-                    local x, y = v3_xyz(sr, p)
-                    if x ~= nil then
-                        local r = math.sqrt(x * x + y * y)
-                        if r >= 1.0 and r < 460.0 then
-                            local b = math.floor(r / step_m)
-                            if b >= 0 and b <= max_b then
-                                bins[b] = bins[b] + 1
-                            end
-                            if cnt >= 6 and r >= 15.0 and r < 410.0 then
-                                gp6_cnt = gp6_cnt + 1
-                                if r > gp6_max then gp6_max = r end
+    if world_half_est == nil and type(sr.World.units) == 'function'
+        and type(sr.Unit.num_scene_graph_items) == 'function' then
+        local ok_wu, wunits = pcall(sr.World.units, world)
+        if ok_wu and type(wunits) == 'table' and #wunits >= 200 then
+            local step_m = 10
+            local max_b = math.floor(460 / step_m) - 1
+            local bins = {}
+            for b = 0, max_b do bins[b] = 0 end
+            local gp6_max, gp6_cnt = 0, 0
+            local lim = math.min(#wunits, 45000)
+            for i = 1, lim do
+                local u = wunits[i]
+                local ok_a, alive = pcall(sr.Unit.alive, u)
+                if ok_a and alive then
+                    local ok_n, cnt = pcall(sr.Unit.num_scene_graph_items, u)
+                    if ok_n and type(cnt) == 'number' and cnt >= 1 then
+                        local ok_p, p = pcall(sr.Unit.world_position, u, 1)
+                        if ok_p and p ~= nil then
+                            local x, y = v3_xyz(sr, p)
+                            if x ~= nil then
+                                local r = math.sqrt(x * x + y * y)
+                                if r >= 1.0 and r < 460.0 then
+                                    local b = math.floor(r / step_m)
+                                    if b >= 0 and b <= max_b then
+                                        bins[b] = bins[b] + 1
+                                    end
+                                    if cnt >= 6 and r >= 15.0 and r < 410.0 then
+                                        gp6_cnt = gp6_cnt + 1
+                                        if r > gp6_max then gp6_max = r end
+                                    end
+                                end
                             end
                         end
                     end
                 end
             end
+            state.gp6_max = gp6_max
+            state.gp6_cnt = gp6_cnt
+            world_half_est, world_edge = classify_map_size_hist(bins, step_m)
         end
     end
-    state.gp6_max = gp6_max
-    state.gp6_cnt = gp6_cnt
-    local half, edge = classify_map_size_hist(bins, step_m)
-    apply_half(half, edge)
+    state.world_est_half = world_half_est
+
+    -- Final selection: authoritative Horde/Blitz/Mega-City -> Zoom-normalized Ship Hologram -> In-world W
+    if mode == 'Horde' or mode == 'Blitz' or world_half_est == MAP_CITY_HALF then
+        apply_half(world_half_est, world_edge)
+    elseif holo_half ~= nil then
+        apply_half(holo_half, holo_edge)
+    elseif world_half_est ~= nil then
+        apply_half(world_half_est, world_edge)
+    end
 end
 
 local function target_scale_for_tier(tier)
@@ -1800,8 +1903,11 @@ local function draw_overlay(px_world, py_world)
             end
             local ms = (state.options and tonumber(state.options.mouse_sens)) or 50
             local hc = (state.options and tonumber(state.options.hud_curve)) or 0
-            local info = string.format('%.0fm(e%d) T%d(%.2f) s%d c%d%s', state.world_half, state.last_edge or 0, state.zoom_tier, sc, ms, hc, d_str)
-            c:text(info, cx - 105, cy + r + 8, {size = 13, color = {180, 235, 255, 220}})
+            local h_str = state.holo_est_half and string.format('%.0f', state.holo_est_half) or '-'
+            local w_str = state.world_est_half and string.format('%.0f', state.world_est_half) or '-'
+            local info = string.format('%.0fm(H:%s/W:%s e%d) T%d(%.2f) s%d c%d%s',
+                state.world_half, h_str, w_str, state.last_edge or 0, state.zoom_tier, sc, ms, hc, d_str)
+            c:text(info, cx - 135, cy + r + 8, {size = 13, color = {180, 235, 255, 220}})
         end
         c:finish()
     end)
@@ -1825,6 +1931,7 @@ local mod = {
     _clamp_cursor_world = clamp_cursor_world,
     _cluster_points = cluster_points,
     _classify_map_size_hist = classify_map_size_hist,
+    _classify_holo_radius = classify_holo_radius,
     _record_destroyed = record_destroyed,
     _is_unit_destroyed = is_unit_destroyed,
     _inspect_unit_meshes = inspect_unit_meshes,
@@ -1892,12 +1999,23 @@ function mod.on_update(ctx, dt)
             state.map_open = false
             clear_overlay()
         end
+        if state.in_mission then
+            state.holo_norm_r = nil
+            state.holo_cnt = 0
+            state.holo_zoomed = false
+        end
         state.in_mission = false
         state.esc_open = false
         state.prev_wrist_open = false
         state.prev_cur_x, state.prev_cur_y = nil, nil
         state.size_detected = false
         state.mission_time = 0
+        local ship_step = (type(dt) == 'number' and dt > 0 and dt < 1) and dt or 0.016
+        state.holo_accum = (state.holo_accum or 0) + ship_step
+        if state.holo_accum >= 1.0 then
+            state.holo_accum = 0
+            pcall(scan_ship_hologram, sr, world)
+        end
         return
     end
     if not state.in_mission then
