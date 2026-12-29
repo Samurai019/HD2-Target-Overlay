@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.14.4 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.14.5 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,15 +12,17 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.14.4'
+local VERSION = '2.14.5'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
+local CONFIG_PATH = nil
 local SCAN_LOG_PATH = nil
 local NEARBY_LOG_PATH = nil
 do
     local appdata = os.getenv('LOCALAPPDATA') or ''
     if appdata ~= '' then
+        CONFIG_PATH = appdata .. '\\MDL\\Helldivers2\\TargetOverlay2.cfg'
         SCAN_LOG_PATH = appdata .. '\\MDL\\Helldivers2\\Mods\\TargetOverlay2\\last_scan.log'
         NEARBY_LOG_PATH = appdata .. '\\MDL\\Helldivers2\\Mods\\TargetOverlay2\\nearby_f9.log'
     end
@@ -212,6 +214,8 @@ local state = {
     enabled = false,
     frame = 0,
     options = default_options(),
+    disk_options = nil,
+    config_path = CONFIG_PATH,
     options_menu = nil,
     option_links = {},
     accum = 0,
@@ -702,30 +706,100 @@ local function is_objective_discovered(x, y)
     return false
 end
 
+local function option_spec_by_key(key)
+    for _, s in ipairs(OPTION_SPECS) do
+        if s.key == key then return s end
+    end
+    return nil
+end
+
+local function load_options_from_disk()
+    local loaded = {}
+    local path = state.config_path
+    if type(path) ~= 'string' or path == '' then return loaded end
+    local ok_f, f = pcall(io.open, path, 'r')
+    if not ok_f or not f then return loaded end
+    pcall(function()
+        for line in f:lines() do
+            local k, v = string.match(line, '^%s*([%w_]+)%s*=%s*(.-)%s*$')
+            if k and v then
+                local spec = option_spec_by_key(k)
+                if spec then
+                    if spec.type == 'slider' then
+                        local num = tonumber(v)
+                        if num ~= nil and num == num and num >= (spec.min or 1) and num <= (spec.max or 100) then
+                            loaded[k] = num
+                        end
+                    else
+                        if v == 'true' or v == '1' then
+                            loaded[k] = true
+                        elseif v == 'false' or v == '0' then
+                            loaded[k] = false
+                        end
+                    end
+                end
+            end
+        end
+    end)
+    pcall(function() f:close() end)
+    return loaded
+end
+
+local function save_options_to_disk()
+    local path = state.config_path
+    if type(path) ~= 'string' or path == '' or type(state.options) ~= 'table' then return end
+    local ok_f, f = pcall(io.open, path, 'w')
+    if not ok_f or not f then return end
+    pcall(function()
+        for _, spec in ipairs(OPTION_SPECS) do
+            local val = state.options[spec.key]
+            if val ~= nil then
+                f:write(spec.key .. '=' .. tostring(val) .. '\n')
+            end
+        end
+        f:flush()
+    end)
+    pcall(function() f:close() end)
+end
+
 local function menu_step(menu)
     if type(menu) ~= 'table' or menu.api ~= 1 or type(menu.register_option) ~= 'function'
         or type(menu.get) ~= 'function' or type(menu.on_change) ~= 'function' then
         return
     end
+    if state.disk_options == nil then
+        state.disk_options = load_options_from_disk()
+        for k, v in pairs(state.disk_options) do
+            state.options[k] = v
+        end
+    end
     if state.options_menu ~= menu then
         state.options_menu = menu
         state.option_links = {}
     end
-    local function apply(spec, value)
+    local function apply(spec, value, persist)
+        local changed = false
         if spec.type == 'slider' then
             if type(value) == 'number' and value == value and value >= (spec.min or 1) and value <= (spec.max or 100) then
                 if state.options[spec.key] ~= value then
                     state.options[spec.key] = value
-                    state.accum = SCAN_INTERVAL
-                    state.dirty = true
+                    changed = true
                 end
             end
         elseif type(value) == 'boolean' and state.options[spec.key] ~= value then
             state.options[spec.key] = value
+            changed = true
+        end
+        if changed then
             state.accum = SCAN_INTERVAL
             state.dirty = true
+            if persist then
+                if state.disk_options then state.disk_options[spec.key] = state.options[spec.key] end
+                save_options_to_disk()
+            end
         end
     end
+    local synced_from_menu = false
     for _, spec in ipairs(OPTION_SPECS) do
         local link = state.option_links[spec.id]
         if link == nil then
@@ -751,14 +825,32 @@ local function menu_step(menu)
             end
             if exists then
                 local opt = spec
-                pcall(menu.on_change, spec.id, function(v) apply(opt, v) end)
+                pcall(menu.on_change, spec.id, function(v) apply(opt, v, true) end)
                 state.option_links[spec.id] = true
+                -- Reconcile ModOptionsMenu with persistent TargetOverlay2.cfg:
+                -- If ModOptionsMenu reset to default (e.g. fresh MDL3.6 without CowboyBingus Logs dir),
+                -- push our saved disk value back into the menu via menu.set().
+                local ok_g, cur = pcall(menu.get, spec.id)
+                local disk_val = state.disk_options and state.disk_options[spec.key]
+                if disk_val ~= nil and ok_g and cur == spec.default and disk_val ~= spec.default then
+                    if type(menu.set) == 'function' then
+                        pcall(menu.set, spec.id, disk_val)
+                    end
+                    apply(spec, disk_val, false)
+                elseif ok_g and cur ~= nil then
+                    apply(spec, cur, false)
+                    if disk_val == nil and cur ~= spec.default then
+                        synced_from_menu = true
+                    end
+                end
             end
-        end
-        if state.option_links[spec.id] then
+        elseif link then
             local ok, val = pcall(menu.get, spec.id)
-            if ok then apply(spec, val) end
+            if ok then apply(spec, val, true) end
         end
+    end
+    if synced_from_menu then
+        save_options_to_disk()
     end
 end
 
@@ -1749,6 +1841,10 @@ function mod.on_enable()
     state.enabled = true
     state.frame = 0
     state.options = default_options()
+    state.disk_options = load_options_from_disk()
+    for k, v in pairs(state.disk_options) do
+        state.options[k] = v
+    end
     state.options_menu = nil
     state.option_links = {}
     state.accum = SCAN_INTERVAL

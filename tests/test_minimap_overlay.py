@@ -192,43 +192,80 @@ class MinimapOverlayTests(unittest.TestCase):
         self.lua.execute('HD2Data = nil')
 
     def test_mod_options_menu_registration_and_toggles(self):
+        import tempfile
         menu_step = self.mod[b'_menu_step']
         kind_enabled = self.mod[b'_kind_enabled']
         st = self.mod[b'_state']
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = str(Path(td) / 'TargetOverlay2.cfg')
+            st[b'config_path'] = cfg_path.encode('utf-8')
+            st[b'disk_options'] = None
+            st[b'options_menu'] = None
 
-        menu = self.lua.eval('''(function()
-            local vals, cbs, reg = {}, {}, {}
-            return {
-                api = 1,
-                reg = reg,
-                register_option = function(id, cfg)
-                    reg[id] = cfg
-                    if vals[id] == nil then vals[id] = cfg.default end
-                    return true
-                end,
-                on_change = function(id, fn) cbs[id] = fn; return true end,
-                get = function(id) return vals[id] end,
-                trigger = function(id, v) vals[id] = v; if cbs[id] then cbs[id](v) end end,
-            }
-        end)()''')
-        menu_step(menu)
-        # Check defaults match legacy mod + new 35m slider
-        self.assertTrue(bool(kind_enabled(b'outpost')))
-        self.assertTrue(bool(kind_enabled(b'objective')))
-        self.assertTrue(bool(kind_enabled(b'credit')))
-        self.assertTrue(bool(kind_enabled(b'blackbox')))
-        self.assertFalse(bool(kind_enabled(b'medal')))
-        self.assertEqual(int(st[b'options'][b'discover_radius']), 35)
-        self.assertFalse(bool(st[b'options'][b'debug_mode']))
-        # Trigger live toggle changes
-        menu[b'trigger'](b'astla.target_overlay.medals', True)
-        menu[b'trigger'](b'astla.target_overlay.credits', False)
-        menu[b'trigger'](b'astla.target_overlay.discover_radius', 25)
-        menu[b'trigger'](b'astla.target_overlay.debug_mode', True)
-        self.assertTrue(bool(kind_enabled(b'medal')))
-        self.assertFalse(bool(kind_enabled(b'credit')))
-        self.assertEqual(int(st[b'options'][b'discover_radius']), 25)
-        self.assertTrue(bool(st[b'options'][b'debug_mode']))
+            menu = self.lua.eval('''(function()
+                local vals, cbs, reg = {}, {}, {}
+                return {
+                    api = 1,
+                    reg = reg,
+                    register_option = function(id, cfg)
+                        reg[id] = cfg
+                        if vals[id] == nil then vals[id] = cfg.default end
+                        return true
+                    end,
+                    on_change = function(id, fn) cbs[id] = fn; return true end,
+                    get = function(id) return vals[id] end,
+                    set = function(id, v) vals[id] = v; return true end,
+                    trigger = function(id, v) vals[id] = v; if cbs[id] then cbs[id](v) end end,
+                }
+            end)()''')
+            menu_step(menu)
+            # Check defaults match legacy mod + new 35m slider
+            self.assertTrue(bool(kind_enabled(b'outpost')))
+            self.assertTrue(bool(kind_enabled(b'objective')))
+            self.assertTrue(bool(kind_enabled(b'credit')))
+            self.assertTrue(bool(kind_enabled(b'blackbox')))
+            self.assertFalse(bool(kind_enabled(b'medal')))
+            self.assertEqual(int(st[b'options'][b'discover_radius']), 35)
+            self.assertFalse(bool(st[b'options'][b'debug_mode']))
+            # Trigger live toggle changes -> persisted to TargetOverlay2.cfg
+            menu[b'trigger'](b'astla.target_overlay.medals', True)
+            menu[b'trigger'](b'astla.target_overlay.credits', False)
+            menu[b'trigger'](b'astla.target_overlay.discover_radius', 25)
+            menu[b'trigger'](b'astla.target_overlay.mouse_sens', 12)
+            menu[b'trigger'](b'astla.target_overlay.debug_mode', True)
+            self.assertTrue(bool(kind_enabled(b'medal')))
+            self.assertFalse(bool(kind_enabled(b'credit')))
+            self.assertEqual(int(st[b'options'][b'discover_radius']), 25)
+            self.assertTrue(bool(st[b'options'][b'debug_mode']))
+            self.assertTrue(Path(cfg_path).exists())
+
+            # Simulate fresh game launch where ModOptionsMenu forgot everything (defaults only):
+            # TargetOverlay2.cfg must restore saved values and push them into menu.set()!
+            st[b'disk_options'] = None
+            st[b'options_menu'] = None
+            st[b'options'][b'mouse_sens'] = 50
+            st[b'options'][b'medals'] = False
+            fresh_menu = self.lua.eval('''(function()
+                local vals, cbs = {}, {}
+                return {
+                    api = 1,
+                    register_option = function(id, cfg)
+                        vals[id] = cfg.default
+                        return true
+                    end,
+                    on_change = function(id, fn) cbs[id] = fn; return true end,
+                    get = function(id) return vals[id] end,
+                    set = function(id, v) vals[id] = v; return true end,
+                }
+            end)()''')
+            menu_step(fresh_menu)
+            self.assertEqual(int(st[b'options'][b'mouse_sens']), 12)
+            self.assertEqual(int(fresh_menu[b'get'](b'astla.target_overlay.mouse_sens')), 12)
+            self.assertTrue(bool(st[b'options'][b'medals']))
+            self.assertTrue(bool(fresh_menu[b'get'](b'astla.target_overlay.medals')))
+            self.assertFalse(bool(st[b'options'][b'credits']))
+            self.assertEqual(int(st[b'options'][b'discover_radius']), 25)
+            st[b'config_path'] = None
 
     def test_sensitivity_hud_curve_and_hot_reload_sync(self):
         st = self.mod[b'_state']
