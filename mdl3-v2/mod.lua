@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.0 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.1 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.0'
+local VERSION = '2.15.1'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -838,18 +838,20 @@ local function menu_step(menu)
                 pcall(menu.on_change, spec.id, function(v) apply(opt, v, true) end)
                 state.option_links[spec.id] = true
                 -- Reconcile ModOptionsMenu with persistent TargetOverlay2.cfg:
-                -- If ModOptionsMenu reset to default (e.g. fresh MDL3.6 without CowboyBingus Logs dir),
-                -- push our saved disk value back into the menu via menu.set().
+                -- TargetOverlay2.cfg is authoritative whenever present (even when the saved value equals
+                -- spec.default, e.g. hud_curve=0 overriding a stale 50 in MDL3's legacy file).
                 local ok_g, cur = pcall(menu.get, spec.id)
                 local disk_val = state.disk_options and state.disk_options[spec.key]
-                if disk_val ~= nil and ok_g and cur == spec.default and disk_val ~= spec.default then
-                    if type(menu.set) == 'function' then
-                        pcall(menu.set, spec.id, disk_val)
+                if disk_val ~= nil then
+                    if (not ok_g) or cur ~= disk_val then
+                        if type(menu.set) == 'function' then
+                            pcall(menu.set, spec.id, disk_val)
+                        end
                     end
                     apply(spec, disk_val, false)
                 elseif ok_g and cur ~= nil then
                     apply(spec, cur, false)
-                    if disk_val == nil and cur ~= spec.default then
+                    if cur ~= spec.default then
                         synced_from_menu = true
                     end
                 end
@@ -1602,6 +1604,7 @@ local function update_mouse_ema(dx, dy, dt)
     -- Exact native PC mouse pipeline (0x12fab5a..0x12fad88):
     -- 1) vx = (dx * mouse_sens) / (dt * 100.0)
     -- 2) If Mouse Smoothing ON (N=3): EMA with alpha = 1/3; if OFF (N=0): pass-through.
+    -- 3) Flush sub-float32 values (< 1e-38) to 0 to match native ucomiss xmm, 0.0f.
     local ms = ((state.options and tonumber(state.options.mouse_sens)) or 50) / 100.0
     local denom = (type(dt) == 'number' and dt > 1e-6) and (dt * MOUSE_VEL_DIVISOR) or 1.0
     local vx = (dx * ms) / denom
@@ -1609,16 +1612,37 @@ local function update_mouse_ema(dx, dy, dt)
     if state.options and state.options.mouse_smooth then
         local alpha = 1.0 / MOUSE_SMOOTH_FRAMES
         local keep = 1.0 - alpha
-        state.mouse_ema_x = alpha * vx + keep * (state.mouse_ema_x or 0)
-        state.mouse_ema_y = alpha * vy + keep * (state.mouse_ema_y or 0)
-        return state.mouse_ema_x, state.mouse_ema_y
+        local ex = alpha * vx + keep * (state.mouse_ema_x or 0)
+        local ey = alpha * vy + keep * (state.mouse_ema_y or 0)
+        if math.abs(ex) < 1e-38 then ex = 0 end
+        if math.abs(ey) < 1e-38 then ey = 0 end
+        state.mouse_ema_x = ex
+        state.mouse_ema_y = ey
+        return ex, ey
     end
     state.mouse_ema_x = 0
     state.mouse_ema_y = 0
     return vx, vy
 end
 
-local function poll_map_inputs(sr, px_world, py_world, step)
+local function step_global_mouse_ema(sr, step)
+    -- Native 0x12f9ea0 updates the mouse velocity EMA every frame globally (even when minimap is closed).
+    init_inputs(sr)
+    local raw_dx, raw_dy = 0, 0
+    local M = sr and sr.Mouse
+    if type(M) == 'table' and state.m_delta_idx ~= nil and type(M.axis) == 'function' then
+        local ok, v = pcall(M.axis, state.m_delta_idx)
+        if ok and v ~= nil then
+            local dx, dy = v3_xyz(sr, v)
+            if dx ~= nil and dy ~= nil then
+                raw_dx, raw_dy = dx, dy
+            end
+        end
+    end
+    return update_mouse_ema(raw_dx, raw_dy, step)
+end
+
+local function poll_map_inputs(sr, px_world, py_world, step, sm_vx, sm_vy)
     step = step or 0.016
     init_inputs(sr)
     local changed = false
@@ -1646,56 +1670,47 @@ local function poll_map_inputs(sr, px_world, py_world, step)
             end
         end
 
-        -- 2. Global mouse velocity + 3-frame EMA (runs every frame like native 0x12f9ea0)
-        local raw_dx, raw_dy = 0, 0
-        if state.m_delta_idx ~= nil and type(M.axis) == 'function' then
-            local ok, v = pcall(M.axis, state.m_delta_idx)
-            if ok and v ~= nil then
-                local dx, dy = v3_xyz(sr, v)
-                if dx ~= nil and dy ~= nil then
-                    raw_dx, raw_dy = dx, dy
-                end
-            end
+        -- 2. Fallback EMA step if caller didn't pre-compute it (e.g. unit tests)
+        if sm_vx == nil or sm_vy == nil then
+            sm_vx, sm_vy = step_global_mouse_ema(sr, step)
         end
-        local sm_vx, sm_vy = update_mouse_ema(raw_dx, raw_dy, step)
 
-        -- 3. RMB cursor panning (exact native 0x18abffe + 0x18ac710..0x18ac86d)
+        -- 3. RMB cursor panning (exact native 0x18abecc + 0x18abffe + 0x18ac710..0x18ac86d)
+        -- Native 0x18abecc checks action 0x800000002's hold_duration (+0x1b70) > 0.0f, NOT instant
+        -- button_down (+0x1b6c). On the press frame hold_duration == 0.0, so native panning begins
+        -- on the 2nd consecutive frame RMB is held (rmb and state.rmb_was_down).
         local rmb = false
         if state.m_rmb_idx ~= nil and type(M.button) == 'function' then
             local ok, val = pcall(M.button, state.m_rmb_idx)
             if ok and type(val) == 'number' and val > 0.5 then rmb = true end
         end
+        local rmb_held = (rmb and state.rmb_was_down == true)
 
-        if rmb then
-            if not state.pan_active then
-                state.cursor_x = px_world or 0
-                state.cursor_y = py_world or 0
-                state.cursor_target_x = state.cursor_x
-                state.cursor_target_y = state.cursor_y
-                state.pan_active = true
-                changed = true
-            end
-            local mps = ((state.options and tonumber(state.options.map_sens)) or 100) / 100.0
-            local in_x = sm_vx * mps
-            local in_y = sm_vy * mps
-            local has_input = (math.abs(in_x) > 1e-6 or math.abs(in_y) > 1e-6)
-            if (not has_input) and state.zoom_t >= 1.0 then
-                state.pan_speed = 0
-            else
-                state.pan_speed = math.min(PAN_RAMP_MAX, (state.pan_speed or 0) + PAN_RAMP_ACCEL * step)
-                if has_input then
-                    local sc = state.scale
-                    local nx = state.cursor_target_x + (state.pan_speed * in_x * step) / sc
-                    local ny = state.cursor_target_y - (state.pan_speed * in_y * step) / sc
-                    nx, ny = clamp_cursor_world(nx, ny, sc, state.world_half)
-                    state.cursor_target_x = nx
-                    state.cursor_target_y = ny
-                    changed = true
-                end
-            end
+        if rmb_held and not state.pan_active then
+            state.cursor_x = px_world or 0
+            state.cursor_y = py_world or 0
+            state.cursor_target_x = state.cursor_x
+            state.cursor_target_y = state.cursor_y
+            state.pan_active = true
+            changed = true
+        end
+
+        local mps = ((state.options and tonumber(state.options.map_sens)) or 100) / 100.0
+        local in_x = rmb_held and (sm_vx * mps) or 0
+        local in_y = rmb_held and (sm_vy * mps) or 0
+        local has_input = (math.abs(in_x) > 1e-38 or math.abs(in_y) > 1e-38)
+        if (not has_input) and state.zoom_t >= 1.0 then
+            state.pan_speed = 0
         else
-            if state.zoom_t >= 1.0 then
-                state.pan_speed = 0
+            state.pan_speed = math.min(PAN_RAMP_MAX, (state.pan_speed or 0) + PAN_RAMP_ACCEL * step)
+            if has_input then
+                local sc = state.scale
+                local nx = state.cursor_target_x + (state.pan_speed * in_x * step) / sc
+                local ny = state.cursor_target_y - (state.pan_speed * in_y * step) / sc
+                nx, ny = clamp_cursor_world(nx, ny, sc, state.world_half)
+                state.cursor_target_x = nx
+                state.cursor_target_y = ny
+                changed = true
             end
         end
         state.rmb_was_down = rmb
@@ -2076,6 +2091,9 @@ function mod.on_update(ctx, dt)
     update_esc_menu_state(sr, open)
     if state.esc_open then open = false end
 
+    -- Always update global mouse velocity EMA every mission frame (matches native 0x12f9ea0)
+    local sm_vx, sm_vy = step_global_mouse_ema(sr, step)
+
     if open then
         if not state.map_open then
             -- Vanilla behavior: zoom tier preserved, pan resets to player on reopen
@@ -2083,13 +2101,14 @@ function mod.on_update(ctx, dt)
             state.map_open_age = 0
             state.map_shown = false
             state.pan_active = false
+            state.pan_speed = 0
             state.rmb_was_down = false
             state.last_cx_w, state.last_cy_w, state.last_sc = nil, nil, nil
             state.draw_accum = WALK_REDRAW_INTERVAL
             state.dirty = true
         end
         state.map_open_age = (state.map_open_age or 0) + step
-        poll_map_inputs(sr, px, py, step)
+        poll_map_inputs(sr, px, py, step, sm_vx, sm_vy)
         if state.pan_active then
             local tx, ty = clamp_cursor_world(state.cursor_target_x, state.cursor_target_y, state.scale, state.world_half)
             state.cursor_target_x, state.cursor_target_y = tx, ty
@@ -2126,6 +2145,7 @@ function mod.on_update(ctx, dt)
         state.map_open_age = 0
         state.map_shown = false
         state.pan_active = false
+        state.pan_speed = 0
         state.rmb_was_down = false
         state.last_cx_w, state.last_cy_w, state.last_sc = nil, nil, nil
         clear_overlay()

@@ -321,6 +321,8 @@ class MinimapOverlayTests(unittest.TestCase):
         self.assertGreater(float(y1), 790.0)
 
         # Hot-reload re-binds when ModOptionsMenu.register_option returns false ('already registered')
+        st[b'config_path'] = b''
+        st[b'disk_options'] = None
         reload_menu = self.lua.eval('''(function()
             local vals = { ['astla.target_overlay.mouse_sens'] = 14, ['astla.target_overlay.hud_curve'] = 50 }
             local cbs = {}
@@ -329,6 +331,7 @@ class MinimapOverlayTests(unittest.TestCase):
                 register_option = function(id, cfg) return false, 'already registered' end,
                 on_change = function(id, fn) cbs[id] = fn; return true end,
                 get = function(id) return vals[id] end,
+                set = function(id, v) vals[id] = v end,
                 trigger = function(id, v) vals[id] = v; if cbs[id] then cbs[id](v) end end,
             }
         end)()''')
@@ -337,6 +340,21 @@ class MinimapOverlayTests(unittest.TestCase):
         self.assertEqual(int(st[b'options'][b'hud_curve']), 50)
         reload_menu[b'trigger'](b'astla.target_overlay.mouse_sens', 7)
         self.assertEqual(int(st[b'options'][b'mouse_sens']), 7)
+
+        # Persistent TargetOverlay2.cfg (e.g. hud_curve=0) overrides stale non-default MDL3 value (50)
+        import tempfile, os
+        with tempfile.NamedTemporaryFile('w', delete=False, suffix='.cfg', encoding='utf-8') as tf:
+            tf.write('mouse_sens=7\nhud_curve=0\n')
+            tmp_cfg = tf.name
+        try:
+            st[b'config_path'] = tmp_cfg.encode('utf-8')
+            st[b'disk_options'] = None
+            st[b'options_menu'] = None
+            menu_step(reload_menu)
+            self.assertEqual(int(st[b'options'][b'hud_curve']), 0)
+            self.assertEqual(int(reload_menu[b'get'](b'astla.target_overlay.hud_curve')), 0)
+        finally:
+            os.unlink(tmp_cfg)
 
     def test_mod_manager_zip_package_format(self):
         import json, re, struct, zipfile
