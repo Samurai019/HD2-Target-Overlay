@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.14.1 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.14.2 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,8 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.14.1'
+local VERSION = '2.14.2'
+local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
 local SCAN_LOG_PATH = nil
@@ -43,8 +44,9 @@ local MAP_CITY_HALF = 350.00
 local MAP_333_HALF = 333.00
 local MAP_300_HALF = 301.41
 local MAP_280_HALF = 281.99
+local MAP_225_HALF = 225.28 -- exact midpoint of N1 variants: 215.04m (Commando, frac=0.20) & 235.52m (Standard N1, frac=0.22)
 local MAP_150_HALF = 149.00
-local MAP_PRESETS = {399.36, 359.64, 350.00, 333.00, 301.41, 281.99, 149.00}
+local MAP_PRESETS = {399.36, 359.64, 350.00, 333.00, 301.41, 281.99, 225.28, 149.00}
 -- Verified high-frequency Mega-City street/building hashes (absent on wilderness maps)
 local CITY_SIGNATURE_HASHES = {
     '68d8727c38c686ab',
@@ -59,11 +61,12 @@ local CURSOR_DISC_RADIUS = 200.0 -- exact native: 448.0 * 0.5 - 24.0 = 200.0px
 -- Exact 3 vanilla zoom scales & 2-stage pan pipeline (mouse_smoothing_frames + pan_speed ramp)
 local ZOOM_SCALES = {0.560897, 1.500000, 3.000000}
 local ZOOM_ANIM_TIME = 0.35
-local PAN_GAIN_AT_UNIT_SCALE = 0.355 -- calibrated for mouse_sens=0.07, map_sens=1.00, Mouse Smoothing ON
+local MAP_OPEN_DELAY = 0.22          -- wait for vanilla minimap pop-open animation (~0.22s) before showing markers
+local MOUSE_VEL_DIVISOR = 100.0      -- native 0x12fab7f: v = (raw_delta * mouse_sens) / (dt * 100.0)
+local MOUSE_SMOOTH_FRAMES = 3        -- native 0x11ed58c: 3-frame EMA (alpha=1/3) when Mouse Smoothing ON, 0 when OFF
 local PAN_SMOOTH_TAU = 0.022         -- visual cursor smoothing
-local MOUSE_SMOOTH_FRAMES = 4        -- native mouse_smoothing_frames moving average
-local PAN_RAMP_ACCEL = 3000.0        -- native +0x150 pan_speed accel (px/s^2)
-local PAN_RAMP_MAX = 500.0           -- native +0x150 pan_speed cap (px/s)
+local PAN_RAMP_ACCEL = 3000.0        -- native 0x18ac7bf: +0x150 pan_speed accel (px/s^2)
+local PAN_RAMP_MAX = 500.0           -- native 0x18ac7f0: +0x150 pan_speed cap (px/s)
 
 local TARGETS = {
     -- Pickups
@@ -146,37 +149,55 @@ local COLORS = {
 }
 
 local OPTION_SPECS = {
+    -- 01 必填：同步游戏设置（置顶）
+    {key = 'mouse_sens', id = 'astla.target_overlay.mouse_sens', type = 'slider', min = 1, max = 200, step = 1, default = 50,
+        section = 'Target Overlay',
+        label = '[必填] 鼠标灵敏度（x100）',
+        description = '必填：对应游戏鼠标灵敏度乘100（如0.07填7，默认0.50填50）。'},
+    {key = 'map_sens', id = 'astla.target_overlay.map_sens', type = 'slider', min = 10, max = 200, step = 5, default = 100,
+        section = 'Target Overlay',
+        label = '[必填] 鼠标地图灵敏度（%）',
+        description = '必填：对应游戏鼠标地图灵敏度（1.00填100）。'},
+    {key = 'mouse_smooth', id = 'astla.target_overlay.mouse_smooth', type = 'toggle', default = true,
+        section = 'Target Overlay',
+        label = '[必填] 鼠标平滑（同步游戏设置）',
+        description = '必填：对应游戏内鼠标平滑开关（开=3帧指数平滑，关=原始输入）。'},
+    {key = 'hud_curve', id = 'astla.target_overlay.hud_curve', type = 'slider', min = 0, max = 100, step = 5, default = 0,
+        section = 'Target Overlay',
+        label = '[必填] HUD 弧度（%）',
+        description = '必填：对应游戏HUD弧度（关闭填0，半弧填50，全弧填100）。'},
+    -- 02 地图标记显示
     {key = 'outposts', id = 'astla.target_overlay.outposts', type = 'toggle', default = true,
+        section = '02 地图标记显示', gap = true,
         label = '标记虫巢',
         description = '红色六边形标记虫穴/构筑者/飞碟；追踪虫巢用红星。'},
     {key = 'objectives', id = 'astla.target_overlay.objectives', type = 'toggle', default = true,
+        section = '02 地图标记显示',
         label = '标记支线',
         description = '白色方块标记未发现的支线，靠近后自动隐藏。'},
     {key = 'credits', id = 'astla.target_overlay.credits', type = 'toggle', default = true,
+        section = '02 地图标记显示',
         label = '标记蓝币',
         description = '蓝色三角标记超级货币，拾取后自动移除。'},
     {key = 'black_boxes', id = 'astla.target_overlay.black_boxes', type = 'toggle', default = true,
+        section = '02 地图标记显示',
         label = '标记黑匣子',
         description = '黄色斜方块标记黑匣子。'},
     {key = 'medals', id = 'astla.target_overlay.medals', type = 'toggle', default = false,
+        section = '02 地图标记显示',
         label = '标记勋章',
         description = '金色圆圈标记勋章（Medal），默认关闭。'},
     {key = 'per_spawner', id = 'astla.target_overlay.per_spawner', type = 'toggle', default = true,
+        section = '02 地图标记显示',
         label = '逐个标记构筑者/虫穴',
         description = '开：逐个小六边形；关：合并为整片大六边形。'},
     {key = 'discover_radius', id = 'astla.target_overlay.discover_radius', type = 'slider', min = 10, max = 80, step = 5, default = 35,
+        section = '02 地图标记显示',
         label = '支线靠近隐藏距离（米）',
         description = '靠近支线此距离内自动隐藏白框（默认35米）。'},
-    {key = 'mouse_sens', id = 'astla.target_overlay.mouse_sens', type = 'slider', min = 1, max = 200, step = 1, default = 50,
-        label = '鼠标灵敏度（x100）',
-        description = '对应游戏鼠标灵敏度乘100（如0.07填7，默认0.50填50）。'},
-    {key = 'map_sens', id = 'astla.target_overlay.map_sens', type = 'slider', min = 10, max = 200, step = 5, default = 100,
-        label = '鼠标地图灵敏度（%）',
-        description = '对应游戏鼠标地图灵敏度（1.00填100）。'},
-    {key = 'hud_curve', id = 'astla.target_overlay.hud_curve', type = 'slider', min = 0, max = 100, step = 5, default = 0,
-        label = 'HUD 弧度（%）',
-        description = '对应游戏HUD弧度（关闭填0，半弧填50，全弧填100）。'},
+    -- 03 调试选项
     {key = 'debug_mode', id = 'astla.target_overlay.debug_mode', type = 'toggle', default = false,
+        section = '03 调试选项', gap = true,
         label = '调试模式',
         description = '显示校准十字/状态栏，并启用F9抓取与扫描日志。'},
 }
@@ -212,11 +233,16 @@ local state = {
     cursor_target_y = 0,
     rmb_was_down = false,
     pan_speed = 0,
-    mouse_ring_x = {},
-    mouse_ring_y = {},
-    mouse_ring_idx = 0,
+    mouse_ema_x = 0,
+    mouse_ema_y = 0,
     in_mission = false,
     map_open = false,
+    map_open_age = 0,
+    map_shown = false,
+    esc_open = false,
+    prev_wrist_open = false,
+    prev_cur_x = nil,
+    prev_cur_y = nil,
     markers = {},
     destroyed_units = {},
     destroyed_spots = {},
@@ -234,11 +260,13 @@ local state = {
     mouse_inited = false,
     m_wheel_idx = nil,
     m_delta_idx = nil,
+    m_cursor_idx = nil,
     m_rmb_idx = nil,
     key_lbracket = nil,
     key_rbracket = nil,
     key_zero = nil,
     key_f9 = nil,
+    key_esc = nil,
 }
 
 local function clamp(v, lo, hi)
@@ -310,11 +338,17 @@ local function unit_pos(sr, unit, label)
     return nil
 end
 
-local function is_in_mission_hub()
+local function mission_meta_hub()
     local D = rawget(_G, 'HD2Data')
     if type(D) ~= 'table' or type(D.mission) ~= 'function' then return nil end
     local ok, m = pcall(D.mission)
-    if ok and type(m) == 'table' and type(m.in_mission) == 'boolean' then
+    if ok and type(m) == 'table' then return m end
+    return nil
+end
+
+local function is_in_mission_hub()
+    local m = mission_meta_hub()
+    if m and type(m.in_mission) == 'boolean' then
         return m.in_mission
     end
     return nil
@@ -698,10 +732,11 @@ local function menu_step(menu)
             state.option_links[spec.id] = false
             local cfg = {
                 type = spec.type or 'toggle',
-                mod = 'Target Overlay',
+                mod = (IS_PACKED_ADDON and spec.section) or 'Target Overlay',
                 label = spec.label,
                 description = spec.description,
                 default = spec.default,
+                gap = spec.gap,
             }
             if spec.type == 'slider' then
                 cfg.min = spec.min or 1
@@ -747,10 +782,24 @@ local function write_scan_log(raw_hits)
     if not f then return end
     local pl = player_info()
     local px, py = pl and pl.x or 0, pl and pl.y or 0
-    f:write(string.format('# TargetOverlay %s | ts=%s | half=%.2f(e%d) | T%d(sc=%.3f) pan=%s | pl=(%.1f,%.1f) cur=(%.1f,%.1f) | hits=%d\n',
-        VERSION, os.date('%Y-%m-%d %H:%M:%S'), state.world_half or 0, state.last_edge or 0,
+    local m = mission_meta_hub()
+    local m_info = ''
+    if m then
+        local parts = {}
+        for k, v in pairs(m) do
+            if type(v) == 'string' or type(v) == 'number' or type(v) == 'boolean' then
+                parts[#parts + 1] = tostring(k) .. '=' .. tostring(v)
+            end
+        end
+        table.sort(parts)
+        m_info = ' | m={' .. table.concat(parts, ',') .. '}'
+    end
+    f:write(string.format('# TargetOverlay %s | ts=%s | half=%.2f(e%d,rc%d,gp%d/%d) mode=%s | T%d(sc=%.3f) pan=%s | pl=(%.1f,%.1f) cur=(%.1f,%.1f) | hits=%d%s\n',
+        VERSION, os.date('%Y-%m-%d %H:%M:%S'), state.world_half or 0, state.last_edge or 0, state.ruler_cnt or 0,
+        math.floor((state.gp6_max or 0) + 0.5), state.gp6_cnt or 0,
+        tostring(state.mission_mode or '?'),
         state.zoom_tier or 0, state.scale or 0, tostring(state.pan_active),
-        px, py, state.cursor_x or 0, state.cursor_y or 0, #raw_hits))
+        px, py, state.cursor_x or 0, state.cursor_y or 0, #raw_hits, m_info))
     for i = 1, #raw_hits do
         local h = raw_hits[i]
         local extra = ''
@@ -951,9 +1000,11 @@ local function classify_map_size_hist(bins, step_m)
             break
         end
     end
-    if edge < 210 then
+    if edge < 200 then
         return MAP_150_HALF, edge
-    elseif edge < 260 then
+    elseif edge < 245 then
+        return MAP_225_HALF, edge
+    elseif edge < 265 then
         return MAP_280_HALF, edge
     elseif edge < 285 then
         return MAP_300_HALF, edge
@@ -971,6 +1022,8 @@ local function is_mega_city_world(sr, world)
         or type(sr.World.units_by_resource) ~= 'function' then
         return false
     end
+    -- Require high density (>=150 units across >=3 city hashes) so 400m Colony maps
+    -- with 1-2 small town blocks are never misclassified as 350m Mega-Cities.
     local hits = 0
     for _, hex in ipairs(CITY_SIGNATURE_HASHES) do
         local ok_id, id64 = pcall(sr.IdString64.from_hex, hex)
@@ -980,13 +1033,13 @@ local function is_mega_city_world(sr, world)
                 local n = 0
                 for _ in pairs(list) do
                     n = n + 1
-                    if n >= 30 then break end
+                    if n >= 150 then break end
                 end
-                if n >= 30 then hits = hits + 1 end
+                if n >= 150 then hits = hits + 1 end
             end
         end
     end
-    return hits >= 2
+    return hits >= 3
 end
 
 local function detect_map_size_from_world(sr, world)
@@ -1004,12 +1057,18 @@ local function detect_map_size_from_world(sr, world)
         end
     end
 
-    -- Priority 1: Authoritative HD2Data mission mode (Horde = 149m, Blitz = 301.4m)
-    if state.mission_mode == 'Horde' then
+    -- Priority 1: Authoritative HD2Data mission mode & difficulty (Horde = 149m, Blitz = 301.4m, Diff 1 = 225.28m)
+    local m = mission_meta_hub()
+    local mode = state.mission_mode or (m and type(m.mode) == 'string' and m.mode) or nil
+    local diff = (m and tonumber(m.difficulty)) or nil
+    if mode == 'Horde' then
         apply_half(MAP_150_HALF, 150)
         return
-    elseif state.mission_mode == 'Blitz' then
+    elseif mode == 'Blitz' then
         apply_half(MAP_300_HALF, 300)
+        return
+    elseif diff == 1 then
+        apply_half(MAP_225_HALF, 225)
         return
     end
 
@@ -1040,11 +1099,13 @@ local function detect_map_size_from_world(sr, world)
                         end
                     end
                 end
-                if cnt >= 20 then
+                state.ruler_cnt = cnt
+                if cnt >= 5 then
                     -- Empirically verified across factions:
+                    --   N1 Trivial (215m Commando / 235.5m Standard) -> <220m (incl. central-only POI);
                     --   Blitz (301.4m) -> 308.9m; Mega-Factory (333m) -> 327.1m; 400m Wilderness -> 367.4~367.6m.
                     local half
-                    if max_r < 220 then half = MAP_150_HALF
+                    if max_r < 220 then half = MAP_225_HALF
                     elseif max_r < 285 then half = MAP_280_HALF
                     elseif max_r < 312 then half = MAP_300_HALF
                     elseif max_r < 336 then half = MAP_333_HALF
@@ -1067,6 +1128,7 @@ local function detect_map_size_from_world(sr, world)
     local max_b = math.floor(460 / step_m) - 1
     local bins = {}
     for b = 0, max_b do bins[b] = 0 end
+    local gp6_max, gp6_cnt = 0, 0
     local lim = math.min(#wunits, 45000)
     for i = 1, lim do
         local u = wunits[i]
@@ -1084,12 +1146,18 @@ local function detect_map_size_from_world(sr, world)
                             if b >= 0 and b <= max_b then
                                 bins[b] = bins[b] + 1
                             end
+                            if cnt >= 6 and r >= 15.0 and r < 410.0 then
+                                gp6_cnt = gp6_cnt + 1
+                                if r > gp6_max then gp6_max = r end
+                            end
                         end
                     end
                 end
             end
         end
     end
+    state.gp6_max = gp6_max
+    state.gp6_cnt = gp6_cnt
     local half, edge = classify_map_size_hist(bins, step_m)
     apply_half(half, edge)
 end
@@ -1154,8 +1222,10 @@ local function init_inputs(sr)
         if type(M.axis_index) == 'function' then
             local ok_w, wi = pcall(M.axis_index, 'wheel')
             local ok_m, mi = pcall(M.axis_index, 'mouse')
+            local ok_c, ci = pcall(M.axis_index, 'cursor')
             state.m_wheel_idx = (ok_w and wi) or nil
             state.m_delta_idx = (ok_m and mi) or nil
+            state.m_cursor_idx = (ok_c and ci) or nil
         end
         if type(M.button_index) == 'function' then
             local ok_r, ri = pcall(M.button_index, 'right')
@@ -1168,10 +1238,69 @@ local function init_inputs(sr)
         local ok2, k2 = pcall(K.button_index, ']')
         local ok3, k3 = pcall(K.button_index, '0')
         local ok4, k4 = pcall(K.button_index, 'f9')
+        local ok5, k5 = pcall(K.button_index, 'esc')
+        if not ok5 or not k5 then
+            ok5, k5 = pcall(K.button_index, 'escape')
+        end
         state.key_lbracket = (ok1 and k1) or false
         state.key_rbracket = (ok2 and k2) or false
         state.key_zero = (ok3 and k3) or false
         state.key_f9 = (ok4 and k4) or false
+        state.key_esc = (ok5 and k5) or false
+    end
+end
+
+local function update_esc_menu_state(sr, wrist_open)
+    local K = sr and sr.Keyboard
+    if state.key_esc and type(K) == 'table' and type(K.pressed) == 'function' then
+        local ok, p = pcall(K.pressed, state.key_esc)
+        if ok and p then
+            if state.esc_open then
+                state.esc_open = false
+            elseif wrist_open then
+                state.esc_open = true
+            end
+            state.prev_cur_x, state.prev_cur_y = nil, nil
+        end
+    end
+    -- Auto-recover if player closed ESC menu via RMB / mouse click instead of pressing ESC:
+    -- 1) RMB pressed while in ESC menu (RMB acts as Back/Close in HD2 ESC menu)
+    if state.esc_open and state.m_rmb_idx ~= nil then
+        local M = sr and sr.Mouse
+        if type(M) == 'table' and type(M.pressed) == 'function' then
+            local ok_r, rp = pcall(M.pressed, state.m_rmb_idx)
+            if ok_r and rp then
+                state.esc_open = false
+                state.prev_cur_x, state.prev_cur_y = nil, nil
+            end
+        end
+    end
+    -- 2) Wristpad lowered (transitioned true -> false) while back in gameplay
+    if state.esc_open and state.prev_wrist_open and (not wrist_open) then
+        state.esc_open = false
+        state.prev_cur_x, state.prev_cur_y = nil, nil
+    end
+    state.prev_wrist_open = wrist_open and true or false
+    -- 3) Mouse moved (raw delta > 2) while OS cursor stayed frozen (locked in-game, not in menu)
+    if state.esc_open and state.m_cursor_idx ~= nil and state.m_delta_idx ~= nil then
+        local M = sr and sr.Mouse
+        if type(M) == 'table' and type(M.axis) == 'function' then
+            local ok_c, cv = pcall(M.axis, state.m_cursor_idx)
+            local ok_m, mv = pcall(M.axis, state.m_delta_idx)
+            if ok_c and cv ~= nil and ok_m and mv ~= nil then
+                local cx, cy = v3_xyz(sr, cv)
+                local dx, dy = v3_xyz(sr, mv)
+                if cx ~= nil and dx ~= nil then
+                    if state.prev_cur_x ~= nil
+                        and (math.abs(dx) > 2.0 or math.abs(dy) > 2.0)
+                        and math.abs(cx - state.prev_cur_x) < 0.01
+                        and math.abs(cy - state.prev_cur_y) < 0.01 then
+                        state.esc_open = false
+                    end
+                    state.prev_cur_x, state.prev_cur_y = cx, cy
+                end
+            end
+        end
     end
 end
 
@@ -1243,30 +1372,30 @@ local function dump_nearby_units(sr, world, px, py)
 end
 
 local function effective_pan_gain(sc)
-    local ms = (state.options and tonumber(state.options.mouse_sens)) or 7
-    local mps = (state.options and tonumber(state.options.map_sens)) or 100
-    return PAN_GAIN_AT_UNIT_SCALE * (ms / 7.0) * (mps / 100.0) / sc
+    -- Steady-state exact engine gain at pan_speed = 500: (500 / 100) * mouse_sens * map_sens / sc
+    local ms = ((state.options and tonumber(state.options.mouse_sens)) or 50) / 100.0
+    local mps = ((state.options and tonumber(state.options.map_sens)) or 100) / 100.0
+    return (PAN_RAMP_MAX / MOUSE_VEL_DIVISOR) * ms * mps / sc
 end
 
-local function reset_mouse_smoothing()
-    state.pan_speed = 0
-    state.mouse_ring_x = {}
-    state.mouse_ring_y = {}
-    state.mouse_ring_idx = 0
-end
-
-local function smooth_mouse_delta(dx, dy)
-    local n = MOUSE_SMOOTH_FRAMES
-    local idx = (state.mouse_ring_idx % n) + 1
-    state.mouse_ring_idx = idx
-    state.mouse_ring_x[idx] = dx
-    state.mouse_ring_y[idx] = dy
-    local sx, sy = 0, 0
-    for i = 1, n do
-        sx = sx + (state.mouse_ring_x[i] or 0)
-        sy = sy + (state.mouse_ring_y[i] or 0)
+local function update_mouse_ema(dx, dy, dt)
+    -- Exact native PC mouse pipeline (0x12fab5a..0x12fad88):
+    -- 1) vx = (dx * mouse_sens) / (dt * 100.0)
+    -- 2) If Mouse Smoothing ON (N=3): EMA with alpha = 1/3; if OFF (N=0): pass-through.
+    local ms = ((state.options and tonumber(state.options.mouse_sens)) or 50) / 100.0
+    local denom = (type(dt) == 'number' and dt > 1e-6) and (dt * MOUSE_VEL_DIVISOR) or 1.0
+    local vx = (dx * ms) / denom
+    local vy = (dy * ms) / denom
+    if state.options and state.options.mouse_smooth then
+        local alpha = 1.0 / MOUSE_SMOOTH_FRAMES
+        local keep = 1.0 - alpha
+        state.mouse_ema_x = alpha * vx + keep * (state.mouse_ema_x or 0)
+        state.mouse_ema_y = alpha * vy + keep * (state.mouse_ema_y or 0)
+        return state.mouse_ema_x, state.mouse_ema_y
     end
-    return sx / n, sy / n
+    state.mouse_ema_x = 0
+    state.mouse_ema_y = 0
+    return vx, vy
 end
 
 local function poll_map_inputs(sr, px_world, py_world, step)
@@ -1297,7 +1426,20 @@ local function poll_map_inputs(sr, px_world, py_world, step)
             end
         end
 
-        -- 2. RMB cursor panning (works at all zoom tiers including Full map!)
+        -- 2. Global mouse velocity + 3-frame EMA (runs every frame like native 0x12f9ea0)
+        local raw_dx, raw_dy = 0, 0
+        if state.m_delta_idx ~= nil and type(M.axis) == 'function' then
+            local ok, v = pcall(M.axis, state.m_delta_idx)
+            if ok and v ~= nil then
+                local dx, dy = v3_xyz(sr, v)
+                if dx ~= nil and dy ~= nil then
+                    raw_dx, raw_dy = dx, dy
+                end
+            end
+        end
+        local sm_vx, sm_vy = update_mouse_ema(raw_dx, raw_dy, step)
+
+        -- 3. RMB cursor panning (exact native 0x18abffe + 0x18ac710..0x18ac86d)
         local rmb = false
         if state.m_rmb_idx ~= nil and type(M.button) == 'function' then
             local ok, val = pcall(M.button, state.m_rmb_idx)
@@ -1311,36 +1453,30 @@ local function poll_map_inputs(sr, px_world, py_world, step)
                 state.cursor_target_x = state.cursor_x
                 state.cursor_target_y = state.cursor_y
                 state.pan_active = true
-                reset_mouse_smoothing()
                 changed = true
             end
-            local raw_dx, raw_dy = 0, 0
-            if state.m_delta_idx ~= nil and type(M.axis) == 'function' then
-                local ok, v = pcall(M.axis, state.m_delta_idx)
-                if ok and v ~= nil then
-                    local dx, dy = v3_xyz(sr, v)
-                    if dx ~= nil and dy ~= nil then
-                        raw_dx, raw_dy = dx, dy
-                    end
+            local mps = ((state.options and tonumber(state.options.map_sens)) or 100) / 100.0
+            local in_x = sm_vx * mps
+            local in_y = sm_vy * mps
+            local has_input = (math.abs(in_x) > 1e-6 or math.abs(in_y) > 1e-6)
+            if (not has_input) and state.zoom_t >= 1.0 then
+                state.pan_speed = 0
+            else
+                state.pan_speed = math.min(PAN_RAMP_MAX, (state.pan_speed or 0) + PAN_RAMP_ACCEL * step)
+                if has_input then
+                    local sc = state.scale
+                    local nx = state.cursor_target_x + (state.pan_speed * in_x * step) / sc
+                    local ny = state.cursor_target_y - (state.pan_speed * in_y * step) / sc
+                    nx, ny = clamp_cursor_world(nx, ny, sc, state.world_half)
+                    state.cursor_target_x = nx
+                    state.cursor_target_y = ny
+                    changed = true
                 end
             end
-            local sm_x, sm_y = smooth_mouse_delta(raw_dx, raw_dy)
-            if math.abs(sm_x) > 0.005 or math.abs(sm_y) > 0.005 then
-                state.pan_speed = math.min(PAN_RAMP_MAX, (state.pan_speed or 0) + PAN_RAMP_ACCEL * step)
-                local ramp = state.pan_speed / PAN_RAMP_MAX
-                local sc = state.scale
-                local gain = effective_pan_gain(sc) * ramp
-                local nx = state.cursor_target_x + sm_x * gain
-                local ny = state.cursor_target_y - sm_y * gain
-                nx, ny = clamp_cursor_world(nx, ny, sc, state.world_half)
-                state.cursor_target_x = nx
-                state.cursor_target_y = ny
-                changed = true
-            else
+        else
+            if state.zoom_t >= 1.0 then
                 state.pan_speed = 0
             end
-        elseif state.rmb_was_down then
-            reset_mouse_smoothing()
         end
         state.rmb_was_down = rmb
     end
@@ -1580,6 +1716,7 @@ local mod = {
     _kind_enabled = kind_enabled,
     _hud_warp = hud_warp,
     _effective_pan_gain = effective_pan_gain,
+    _update_mouse_ema = update_mouse_ema,
     _state = state,
 }
 
@@ -1635,6 +1772,9 @@ function mod.on_update(ctx, dt)
             clear_overlay()
         end
         state.in_mission = false
+        state.esc_open = false
+        state.prev_wrist_open = false
+        state.prev_cur_x, state.prev_cur_y = nil, nil
         state.size_detected = false
         state.mission_time = 0
         return
@@ -1694,16 +1834,22 @@ function mod.on_update(ctx, dt)
     end
 
     local open = is_minimap_open(sr, world, pl)
+    update_esc_menu_state(sr, open)
+    if state.esc_open then open = false end
 
     if open then
         if not state.map_open then
             -- Vanilla behavior: zoom tier preserved, pan resets to player on reopen
+            state.map_open = true
+            state.map_open_age = 0
+            state.map_shown = false
             state.pan_active = false
             state.rmb_was_down = false
             state.last_cx_w, state.last_cy_w, state.last_sc = nil, nil, nil
             state.draw_accum = WALK_REDRAW_INTERVAL
             state.dirty = true
         end
+        state.map_open_age = (state.map_open_age or 0) + step
         poll_map_inputs(sr, px, py, step)
         if state.pan_active then
             local tx, ty = clamp_cursor_world(state.cursor_target_x, state.cursor_target_y, state.scale, state.world_half)
@@ -1719,23 +1865,27 @@ function mod.on_update(ctx, dt)
                 state.cursor_x, state.cursor_y = tx, ty
             end
         end
-        state.draw_accum = state.draw_accum + step
-        local cx_w, cy_w, sc = compute_map_center(px, py)
-        local view_changed = (state.last_cx_w == nil)
-            or math.abs(cx_w - state.last_cx_w) > 0.15
-            or math.abs(cy_w - state.last_cy_w) > 0.15
-            or math.abs(sc - state.last_sc) > 0.0005
-        local need_now = (not state.map_open) or state.dirty
-            or (view_changed and (state.zoom_t < 1.0 or state.rmb_was_down or state.draw_accum >= WALK_REDRAW_INTERVAL))
-        if need_now then
-            state.map_open = true
-            state.dirty = false
-            state.draw_accum = 0
-            state.last_cx_w, state.last_cy_w, state.last_sc = cx_w, cy_w, sc
-            draw_overlay(px, py)
+        if state.map_open_age >= MAP_OPEN_DELAY then
+            state.draw_accum = state.draw_accum + step
+            local cx_w, cy_w, sc = compute_map_center(px, py)
+            local view_changed = (state.last_cx_w == nil)
+                or math.abs(cx_w - state.last_cx_w) > 0.15
+                or math.abs(cy_w - state.last_cy_w) > 0.15
+                or math.abs(sc - state.last_sc) > 0.0005
+            local need_now = (not state.map_shown) or state.dirty
+                or (view_changed and (state.zoom_t < 1.0 or state.rmb_was_down or state.draw_accum >= WALK_REDRAW_INTERVAL))
+            if need_now then
+                state.map_shown = true
+                state.dirty = false
+                state.draw_accum = 0
+                state.last_cx_w, state.last_cy_w, state.last_sc = cx_w, cy_w, sc
+                draw_overlay(px, py)
+            end
         end
     elseif state.map_open then
         state.map_open = false
+        state.map_open_age = 0
+        state.map_shown = false
         state.pan_active = false
         state.rmb_was_down = false
         state.last_cx_w, state.last_cy_w, state.last_sc = nil, nil, nil

@@ -107,7 +107,8 @@ def build_package() -> Path:
         raise SystemExit('ERROR: VERSION constant not found')
     version = m.group(1)
 
-    source = code.encode('utf-8')
+    packed_code = code.replace('local IS_PACKED_ADDON = false', 'local IS_PACKED_ADDON = true', 1)
+    source = packed_code.encode('utf-8')
     validate_lua_syntax(source)
     patch_bytes = pack_lua_patch(addon_name, source)
 

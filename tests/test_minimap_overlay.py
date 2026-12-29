@@ -236,14 +236,31 @@ class MinimapOverlayTests(unittest.TestCase):
         hud_warp = self.mod[b'_hud_warp']
         menu_step = self.mod[b'_menu_step']
 
-        # Linear scaling with mouse_sens and map_sens
+        # Exact native steady-state gain: (500 / 100) * (mouse_sens / 100) * (map_sens / 100) / sc
         st[b'options'][b'mouse_sens'] = 7
         st[b'options'][b'map_sens'] = 100
-        self.assertAlmostEqual(float(pan_gain(1.0)), 0.355, places=5)
+        self.assertAlmostEqual(float(pan_gain(1.0)), 0.350, places=5)
         st[b'options'][b'mouse_sens'] = 14
-        self.assertAlmostEqual(float(pan_gain(1.0)), 0.710, places=5)
+        self.assertAlmostEqual(float(pan_gain(1.0)), 0.700, places=5)
         st[b'options'][b'map_sens'] = 50
-        self.assertAlmostEqual(float(pan_gain(1.0)), 0.355, places=5)
+        self.assertAlmostEqual(float(pan_gain(1.0)), 0.350, places=5)
+
+        # Native 3-frame EMA (Mouse Smoothing ON) vs pass-through (OFF)
+        ema = self.mod[b'_update_mouse_ema']
+        st[b'options'][b'mouse_sens'] = 50
+        st[b'options'][b'mouse_smooth'] = False
+        vx_off, vy_off = ema(10.0, 0.0, 0.01)
+        # (10 * 0.50) / (0.01 * 100.0) = 5.0
+        self.assertAlmostEqual(float(vx_off), 5.0, places=5)
+        self.assertAlmostEqual(float(vy_off), 0.0, places=5)
+        st[b'options'][b'mouse_smooth'] = True
+        st[b'mouse_ema_x'] = 0.0
+        st[b'mouse_ema_y'] = 0.0
+        vx1, _ = ema(10.0, 0.0, 0.01)
+        vx2, _ = ema(0.0, 0.0, 0.01)
+        # Frame 1: (1/3)*5.0 = 5/3; Frame 2: (2/3)*(5/3) = 10/9 (stays non-zero on sparse slow frames!)
+        self.assertAlmostEqual(float(vx1), 5.0 / 3.0, places=5)
+        self.assertAlmostEqual(float(vx2), 10.0 / 9.0, places=5)
 
         # HUD vertical contraction (0% identity, 100% contracts toward vertical center)
         x0, y0 = hud_warp(1672.0, 816.0, 1920.0, 1080.0, 0)
@@ -299,7 +316,8 @@ class MinimapOverlayTests(unittest.TestCase):
             self.assertEqual((magic, type_cnt, item_cnt), (0xF0000011, 1, 1))
             src_len, ver = struct.unpack_from('<II', patch, 192)
             self.assertEqual(ver, 2)
-            self.assertEqual(patch[200 : 200 + src_len], mod_src)
+            expected_src = mod_src.replace(b'local IS_PACKED_ADDON = false', b'local IS_PACKED_ADDON = true', 1)
+            self.assertEqual(patch[200 : 200 + src_len], expected_src)
 
 
 if __name__ == '__main__':
