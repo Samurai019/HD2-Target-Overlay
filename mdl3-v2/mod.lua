@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.14.3 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.14.4 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.14.3'
+local VERSION = '2.14.4'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -956,6 +956,31 @@ local function scan_targets(sr, world)
     end
 
     state.markers = markers
+    -- Self-correcting map-radius floor: a real gameplay target (outpost/objective/pickup)
+    -- cannot spawn outside the playable circle; if an auto-detected radius is smaller than
+    -- max_target_r + 10m (e.g. 282m map misclassified as 225m), promote to the next tier.
+    if (not state.manual_size) and state.size_detected and #markers > 0 then
+        local max_tr = 0
+        for i = 1, #markers do
+            local mk = markers[i]
+            local r = math.sqrt(mk.x * mk.x + mk.y * mk.y)
+            if r > max_tr then max_tr = r end
+        end
+        local need_half = state.world_half
+        if max_tr > 350.0 and need_half < MAP_WORLD_HALF then need_half = MAP_WORLD_HALF
+        elseif max_tr > 300.0 and need_half < MAP_333_HALF then need_half = MAP_333_HALF
+        elseif max_tr > 275.0 and need_half < MAP_300_HALF then need_half = MAP_300_HALF
+        elseif max_tr > 215.0 and need_half < MAP_280_HALF then need_half = MAP_280_HALF
+        end
+        if need_half > state.world_half then
+            state.world_half = need_half
+            if state.zoom_tier == 1 then
+                state.scale = MAP_RADIUS / state.world_half
+                state.zoom_to = state.scale
+                state.zoom_t = 1.0
+            end
+        end
+    end
     state.dirty = true
 end
 
