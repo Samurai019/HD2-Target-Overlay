@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.6 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.7 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.6'
+local VERSION = '2.15.7'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -414,13 +414,17 @@ local function check_wrist_pad(sr, u)
     if not ok_h or not has_sm then return false, false end
     local res = {pcall(sr.Unit.animation_get_state, u)}
     if not res[1] then return false, false end
-    local l9, l10, l11, l27 = res[9 + 2], res[10 + 2], res[11 + 2], res[27 + 2]
+    local l9, l10, l11, l13, l27 = res[9 + 2], res[10 + 2], res[11 + 2], res[13 + 2], res[27 + 2]
     -- Standing/crouching: L11=3(opening)/5(open), L27=5
     -- Prone:              L11=6(opening)/8(open), L27=5
     -- First frame of close (any stance): L27 drops 5 -> 2 immediately.
     local wrist_open = (l27 == 5) and (l11 == 5 or l11 == 8 or l11 == 3 or l11 == 6)
-    -- Seated inside vehicle (FRV / Exosuit / Tank): L9=294, L10=688 (no wrist-pad animation)
-    local in_vehicle = (l9 == 294 and l10 == 688)
+    -- Layer 13 is the dedicated Vehicle/Emplacement animation layer in avatar_helldiver.state_machine:
+    --   3   = default_state (StateType_Empty, fresh spawn before entering any vehicle)
+    --   36  = vehicle_exit_done (StateType_Empty, on-foot after exiting a vehicle)
+    --   103 = dead (StateType_Ragdoll)
+    --   all other active states = FRV / Exosuit / Tank / LAV / Manned Turret / AT Emplacement.
+    local in_vehicle = (l9 == 294 and l10 == 688 and l13 ~= nil and l13 ~= 3 and l13 ~= 36 and l13 ~= 103)
     return wrist_open, in_vehicle
 end
 
@@ -1694,12 +1698,20 @@ local function detect_map_size_from_world(sr, world)
     -- Final selection:
     -- 1. Authoritative Horde (127m)
     -- 2. Exact continuous War Table hard-clip measurement (state.holo_exact_max_r -> <0.5% error across all sizes,
-    --    including POI-expanded maps like 233m and 418m!)
+    --    including POI-expanded maps like 233m and 418m!). Because War Table props are strictly clipped INSIDE
+    --    r <= 3.3 * d_2d70, exact_max_r is a strict lower bound: on very sparse tables (e.g. icy N1 with cnt=52),
+    --    no prop reaches the outer rim, so clamp upward against known lower bounds (diff==1 -> >=225m, or sparse table < W).
     -- 3. Legacy bucketed fallbacks (Mega-City 350m, small-map r96, in-world ruler W)
     if mode == 'Horde' then
         apply_half(world_half_est, world_edge)
     elseif holo_half ~= nil and state.holo_exact_max_r ~= nil then
-        apply_half(holo_half, holo_edge)
+        local chosen_half, chosen_edge = holo_half, holo_edge
+        if diff == 1 and chosen_half < MAP_225_HALF then
+            chosen_half, chosen_edge = MAP_225_HALF, world_edge
+        elseif world_half_est ~= nil and (state.holo_cnt or 0) < 80 and chosen_half < world_half_est - 15.0 then
+            chosen_half, chosen_edge = world_half_est, world_edge
+        end
+        apply_half(chosen_half, chosen_edge)
     elseif world_half_est == MAP_CITY_HALF then
         apply_half(world_half_est, world_edge)
     elseif holo_half ~= nil and (state.holo_norm_r or 0) < 0.78 then
@@ -2470,7 +2482,10 @@ function mod.on_update(ctx, dt)
     state.prev_raw_wrist_open = wrist_open
     local open = wrist_open or (in_vehicle and state.veh_map_open)
     update_esc_menu_state(sr, open)
-    if state.esc_open then open = false end
+    if state.esc_open then
+        open = false
+        state.veh_map_open = false
+    end
 
     -- Always update global mouse velocity EMA every mission frame (matches native 0x12f9ea0)
     local sm_vx, sm_vy = step_global_mouse_ema(sr, step)
