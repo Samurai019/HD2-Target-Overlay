@@ -67,7 +67,7 @@ class MinimapOverlayTests(unittest.TestCase):
         classify = self.mod[b'_classify_map_size_hist']
         samples = [
             # (expected_world_half, 23-bin 20m radial counts from live probe_v2.log)
-            (149.00, [108,286,347,164,270,405,671,643,507,110,72,71,76,65,52,39,46,45,38,22,16,10,11]),
+            (126.98, [108,286,347,164,270,405,671,643,507,110,72,71,76,65,52,39,46,45,38,22,16,10,11]),
             (359.64, [60,250,458,506,569,681,610,639,820,1025,1063,1066,1249,1332,1103,800,558,271,209,211,47,5,0]),
             (399.36, [43,82,139,438,596,332,435,727,893,831,690,718,967,1235,1478,1377,1621,899,502,276,151,31,9]),
             (399.36, [108,144,199,378,316,545,711,853,931,1079,1070,1120,1409,1654,1329,1404,1394,1170,1072,892,693,452,322]),
@@ -79,13 +79,13 @@ class MinimapOverlayTests(unittest.TestCase):
 
     def test_classify_holo_radius_live_samples(self):
         classify_holo = self.mod[b'_classify_holo_radius']
-        self.assertAlmostEqual(float(classify_holo(0.320)), 149.00, places=1)
+        self.assertAlmostEqual(float(classify_holo(0.320)), 126.98, places=1)
         self.assertAlmostEqual(float(classify_holo(0.502)), 225.28, places=1)
         self.assertAlmostEqual(float(classify_holo(0.635)), 225.28, places=1)
-        self.assertAlmostEqual(float(classify_holo(0.840)), 281.99, places=1)
-        self.assertAlmostEqual(float(classify_holo(0.950)), 301.41, places=1)
-        self.assertAlmostEqual(float(classify_holo(1.070)), 333.00, places=1)
-        self.assertAlmostEqual(float(classify_holo(1.160)), 350.00, places=1)
+        self.assertAlmostEqual(float(classify_holo(0.795)), 281.99, places=1)
+        self.assertAlmostEqual(float(classify_holo(0.850)), 301.41, places=1)
+        self.assertAlmostEqual(float(classify_holo(0.940)), 333.00, places=1)
+        self.assertAlmostEqual(float(classify_holo(1.030)), 359.64, places=1)
         self.assertAlmostEqual(float(classify_holo(1.205)), 399.36, places=1)
         self.assertAlmostEqual(float(classify_holo(2.045 / 1.70)), 399.36, places=1)
         self.assertIsNone(classify_holo(0.0))
