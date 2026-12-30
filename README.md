@@ -1,9 +1,9 @@
 # HD2 Target Overlay
 
 《绝地潜兵 2》（Helldivers 2）小地图目标标记 Mod。  
-当前主线版本：**v2.15.4（MDL3 纯 Lua 5.1 版）** — **零 FFI、零内存读取**，完全基于原生 Stingray API + `MDL3.gui` + `HD2Data`，适配最新游戏版本。
+当前主线版本：**v2.15.5（MDL3 纯 Lua 5.1 版）** — **零 FFI、零内存读取**，完全基于原生 Stingray API + `MDL3.gui` + `HD2Data`，适配最新游戏版本。
 
-- **最新版本下载**：[Target-Overlay-2.15.4-MDL3.zip](https://github.com/Samurai019/HD2-Target-Overlay/releases/latest)
+- **最新版本下载**：[Target-Overlay-2.15.5-MDL3.zip](https://github.com/Samurai019/HD2-Target-Overlay/releases/latest)
 - **全部发布记录**：[GitHub Releases](https://github.com/Samurai019/HD2-Target-Overlay/releases)
 
 ---
@@ -16,7 +16,7 @@
 | 红色尖锐八角星 | 追踪虫巢穴（组合特征自动识别） | 洞口摧毁后自动移除 |
 | 白色空心方块 | 未发现的支线任务（含干扰塔、激光雷达站、迫击炮、炮艇厂、侦测塔、逃生舱、大炮、防空阵地等） | 任意潜兵靠近 35m 内（可调）自动让位给原版图标；远程炸毁后通过废墟网格自动隐藏 |
 | 亮青蓝空心三角 | 超级货币（Super Credits） | 拾取后自动移除 |
-| 黄色空心斜方块 | 黑匣子 | 拾取 / 卸载后移除 |
+| 黄色空心斜方块 | 任务物品（黑匣子、导弹发射密码、情报/坐标物品、SSSD 硬盘） | 拾取 / 互动隐藏 / 卸载后自动移除 |
 | 金色空心圆圈 | 勋章（Medal，默认关闭） | 拾取后自动移除 |
 
 ### 核心特性
@@ -39,8 +39,8 @@
 
 ### 方式一：使用 Mod 管理器导入（推荐，支持 Arsenal / HD2ModManager）
 1. 确保已在管理器中安装并启用 **MDL3 (`3.6.0+`)** 与 **HD2 Data Hub (`0.7.5+`)**。
-2. 从 [Releases](https://github.com/Samurai019/HD2-Target-Overlay/releases/latest) 下载 `Target-Overlay-2.15.4-MDL3.zip`。
-3. 直接将该 ZIP 导入 **Arsenal** 或 **HD2ModManager**，勾选 `Target Overlay 2.15.4`。
+2. 从 [Releases](https://github.com/Samurai019/HD2-Target-Overlay/releases/latest) 下载 `Target-Overlay-2.15.5-MDL3.zip`。
+3. 直接将该 ZIP 导入 **Arsenal** 或 **HD2ModManager**，勾选 `Target Overlay 2.15.5`。
 4. **部署顺序**：确保 **MDL3.6 位于最高优先级（最后部署）**，点击 Deploy 后启动游戏。
 5. 若此前手动放过散装实时版 `Mods\TargetOverlay2\mod.lua`，请先移除或禁用，避免重复加载。
 

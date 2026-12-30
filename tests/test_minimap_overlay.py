@@ -92,8 +92,9 @@ class MinimapOverlayTests(unittest.TestCase):
 
     def test_holo_max_r_to_half_exact_continuous(self):
         exact = self.mod[b'_holo_max_r_to_half']
-        # Live verified readings: N10 400m -> 1.253 (399.05m), N1 Colony 282m -> 0.871 (280.51m), Eradicate 127m -> 0.376 (126.9m)
+        # Live verified readings: N10 400m -> 1.253 (399.05m), POI-expanded 418m -> 1.315 (418.29m), N1 Colony 282m -> 0.871 (280.51m)
         self.assertAlmostEqual(float(exact(1.253)), 399.05, delta=0.5)
+        self.assertAlmostEqual(float(exact(1.315)), 418.29, delta=0.5)
         self.assertAlmostEqual(float(exact(0.871)), 280.51, delta=0.5)
         self.assertAlmostEqual(float(exact(0.376)), 126.92, delta=0.5)
         self.assertIsNone(exact(0.0))

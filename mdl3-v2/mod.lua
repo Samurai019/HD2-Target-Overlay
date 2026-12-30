@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.4 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.5 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.4'
+local VERSION = '2.15.5'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -76,10 +76,16 @@ local PAN_RAMP_ACCEL = 3000.0        -- native 0x18ac7bf: +0x150 pan_speed accel
 local PAN_RAMP_MAX = 500.0           -- native 0x18ac7f0: +0x150 pan_speed cap (px/s)
 
 local TARGETS = {
-    -- Pickups
+    -- Pickups & Mission Items (black box, ICBM launch codes briefcase, intel/coordinates, SSSD)
     {'credit', 'credit', 'bd6f4de16b9aedcd'},
     {'medal', 'medal', '773c4184e4bad0df'},
     {'blackbox', 'blackbox', '3de2415ea33b6897'},
+    {'briefcase', 'blackbox', '90001feac563d6a1'},
+    {'generic_intel', 'blackbox', 'f48e9dec9cc20d8a'},
+    {'cy_coordinates', 'blackbox', 'aebfa791c98b904e'},
+    {'generic_intel_bunker', 'blackbox', '9867d9ec6ac7e680'},
+    {'carry_data', 'blackbox', 'f41432892465c5fd'},
+    {'cy_carry_data', 'blackbox', '9e0e5e86a44c62a1'},
     -- Bug outposts & side objectives
     {'bug_spawner_hunter', 'outpost', 'bc2af8548c6d5e06'},
     {'bug_spawner_bile_titan', 'outpost', '3a2cef12ed32a088'},
@@ -188,8 +194,8 @@ local OPTION_SPECS = {
         description = '蓝色三角标记超级货币，拾取后自动移除。'},
     {key = 'black_boxes', id = 'astla.target_overlay.black_boxes', type = 'toggle', default = true,
         section = '02 地图标记显示',
-        label = '标记黑匣子',
-        description = '黄色斜方块标记黑匣子。'},
+        label = '标记任务物品',
+        description = '黄色斜方块标记黑匣子、情报坐标、导弹发射密码、SSSD硬盘等任务物品。'},
     {key = 'medals', id = 'astla.target_overlay.medals', type = 'toggle', default = false,
         section = '02 地图标记显示',
         label = '标记勋章',
@@ -257,6 +263,7 @@ local state = {
     map_shown = false,
     esc_open = false,
     prev_wrist_open = false,
+    prev_raw_wrist_open = false,
     prev_cur_x = nil,
     prev_cur_y = nil,
     markers = {},
@@ -607,7 +614,7 @@ local function mesh_set_changed_heavily(base_set, cur_set)
     return (kept / base_cnt) <= 0.5
 end
 
-local function inspect_unit_meshes(sr, u, label, x, y)
+local function inspect_unit_meshes(sr, u, label, x, y, hide_when_invisible)
     if type(sr.Unit.num_meshes) ~= 'function' or type(sr.Unit.mesh) ~= 'function' then return '', false end
     if type(sr.Mesh) ~= 'table' or type(sr.Mesh.visibility) ~= 'function' then return '', false end
     local ok_nm, nm = pcall(sr.Unit.num_meshes, u)
@@ -639,6 +646,9 @@ local function inspect_unit_meshes(sr, u, label, x, y)
                 end
             end
         end
+    end
+    if hide_when_invisible and cur_cnt == 0 then
+        return '', true
     end
 
     -- Generic auto-detect: compare against initial visible mesh baseline recorded after mission load
@@ -1000,7 +1010,9 @@ local function scan_targets(sr, world)
                                         vis, is_done = inspect_unit_meshes(sr, u, label, x, y)
                                     end
                                 elseif kind == 'outpost' and (DESTROYED_MESH_HASHES[label] ~= nil or is_debug_enabled()) then
-                                    vis, is_done = inspect_unit_meshes(sr, u, label, x, y)
+                                    vis, is_done = inspect_unit_meshes(sr, u, label, x, y, false)
+                                elseif kind == 'blackbox' then
+                                    vis, is_done = inspect_unit_meshes(sr, u, label, x, y, true)
                                 end
                                 if not is_done then
                                     raw_hits[#raw_hits + 1] = {label = label, kind = kind, x = x, y = y, vis = vis}
@@ -1188,9 +1200,9 @@ local function holo_max_r_to_half(max_r_norm)
     --   War Table clips hologram terrain/building props at r_uv < 0.5 * d_2d70;
     --   anchor scale is 6.6 -> unzoomed r_max = 3.3 * d_2d70;
     --   minimap half-width is (d_2d70 + 0.01) * 1024.0.
-    if type(max_r_norm) ~= 'number' or max_r_norm < 0.25 or max_r_norm > 1.32 then return nil end
+    if type(max_r_norm) ~= 'number' or max_r_norm < 0.25 or max_r_norm > 1.45 then return nil end
     local half = (max_r_norm / 3.3 + 0.01) * 1024.0
-    if half < 120.0 then half = 120.0 elseif half > 415.0 then half = 415.0 end
+    if half < 120.0 then half = 120.0 elseif half > 460.0 then half = 460.0 end
     return half
 end
 
@@ -1344,12 +1356,12 @@ local function scan_ship_hologram(sr, world)
             zoom = zoomed and SHIP_HOLO_LOADOUT_ZOOM or 1.0
         end
         local norm_r = span_r / zoom
-        -- Compute exact continuous max_r from flat hologram prop groups (cnt >= 4, r_norm <= 1.32)
+        -- Compute exact continuous max_r from flat hologram prop groups (cnt >= 4, r_norm <= 1.45)
         local exact_max_r, exact_cnt = 0, 0
         for _, g in pairs(by_res) do
             if g.cnt >= 4 then
                 local rn = g.max_r / zoom
-                if rn >= 0.25 and rn <= 1.32 then
+                if rn >= 0.25 and rn <= 1.45 then
                     exact_cnt = exact_cnt + g.cnt
                     if rn > exact_max_r then exact_max_r = rn end
                 end
@@ -1510,11 +1522,15 @@ local function detect_map_size_from_world(sr, world)
     state.world_est_half = world_half_est
 
     -- Final selection:
-    -- 1. Authoritative Horde (150m) / Mega-City (350m)
-    -- 2. Ship Hologram for Small maps (norm_r < 0.78 -> 150m / 225m, huge clean gap below 1.03m)
-    -- 3. In-world Playable Ruler / Density W for Medium & Large maps (301m / 360m / 400m),
-    --    since War Table hologram prop spans overlap in 1.03..1.20m across 301m/360m/400m maps.
-    if mode == 'Horde' or world_half_est == MAP_CITY_HALF then
+    -- 1. Authoritative Horde (127m)
+    -- 2. Exact continuous War Table hard-clip measurement (state.holo_exact_max_r -> <0.5% error across all sizes,
+    --    including POI-expanded maps like 233m and 418m!)
+    -- 3. Legacy bucketed fallbacks (Mega-City 350m, small-map r96, in-world ruler W)
+    if mode == 'Horde' then
+        apply_half(world_half_est, world_edge)
+    elseif holo_half ~= nil and state.holo_exact_max_r ~= nil then
+        apply_half(holo_half, holo_edge)
+    elseif world_half_est == MAP_CITY_HALF then
         apply_half(world_half_est, world_edge)
     elseif holo_half ~= nil and (state.holo_norm_r or 0) < 0.78 then
         apply_half(holo_half, holo_edge)
@@ -2199,6 +2215,7 @@ function mod.on_update(ctx, dt)
         state.esc_open = false
         state.veh_map_open = false
         state.prev_wrist_open = false
+        state.prev_raw_wrist_open = false
         state.prev_cur_x, state.prev_cur_y = nil, nil
         state.size_detected = false
         state.mission_time = 0
@@ -2266,14 +2283,18 @@ function mod.on_update(ctx, dt)
     end
 
     local wrist_open, in_vehicle = is_minimap_open(sr, world, pl)
-    if not in_vehicle or (pl ~= nil and not pl.alive) then
+    if wrist_open or not in_vehicle or (pl ~= nil and not pl.alive) then
+        -- Whenever wrist-pad animation is active, the player is on foot -> never latch veh_map_open.
         state.veh_map_open = false
-    elseif (not state.esc_open) and state.key_tab and type(sr.Keyboard) == 'table' and type(sr.Keyboard.pressed) == 'function' then
+    elseif (not state.prev_raw_wrist_open) and (not state.esc_open) and state.key_tab
+        and type(sr.Keyboard) == 'table' and type(sr.Keyboard.pressed) == 'function' then
+        -- Only toggle vehicle minimap when NOT closing an on-foot wrist-pad map (prev_raw_wrist_open == false).
         local ok_t, tab_p = pcall(sr.Keyboard.pressed, state.key_tab)
         if ok_t and tab_p then
             state.veh_map_open = not state.veh_map_open
         end
     end
+    state.prev_raw_wrist_open = wrist_open
     local open = wrist_open or (in_vehicle and state.veh_map_open)
     update_esc_menu_state(sr, open)
     if state.esc_open then open = false end
