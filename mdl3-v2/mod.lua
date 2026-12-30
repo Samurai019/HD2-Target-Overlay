@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.3 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.4 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.3'
+local VERSION = '2.15.4'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -230,6 +230,7 @@ local state = {
     size_detected = false,
     holo_accum = 0,
     holo_norm_r = nil,
+    holo_exact_max_r = nil,
     holo_cnt = 0,
     holo_zoomed = false,
     holo_est_half = nil,
@@ -1182,6 +1183,17 @@ local function is_mega_city_world(sr, world)
     return hits >= 3
 end
 
+local function holo_max_r_to_half(max_r_norm)
+    -- Exact native War Table hard-clip formula (0x014012b7..0x01401339 & 0x018ab630):
+    --   War Table clips hologram terrain/building props at r_uv < 0.5 * d_2d70;
+    --   anchor scale is 6.6 -> unzoomed r_max = 3.3 * d_2d70;
+    --   minimap half-width is (d_2d70 + 0.01) * 1024.0.
+    if type(max_r_norm) ~= 'number' or max_r_norm < 0.25 or max_r_norm > 1.32 then return nil end
+    local half = (max_r_norm / 3.3 + 0.01) * 1024.0
+    if half < 120.0 then half = 120.0 elseif half > 415.0 then half = 415.0 end
+    return half
+end
+
 local function classify_holo_radius(norm_r)
     -- Verified against live Super Destroyer hologram dumps (linear scale ~355 m/m):
     --   150m Eradicate -> 0.320m | N1 Small (225m) -> 0.635m (225/0.635 = 354.8) |
@@ -1258,23 +1270,46 @@ local function scan_ship_hologram(sr, world)
 
     local ok_wu, wunits = pcall(sr.World.units, world)
     if not ok_wu or type(wunits) ~= 'table' then return end
+    local has_res_name = (type(sr.Unit.resource_name) == 'function')
     local rads = {}
+    local by_res = {}
     local lim = math.min(#wunits, 12000)
     for i = 1, lim do
         local u = wunits[i]
-        local ok_al, alive = pcall(sr.Unit.alive, u)
-        if ok_al and alive then
-            local ok_n, ncnt = pcall(sr.Unit.num_scene_graph_items, u)
-            if ok_n and type(ncnt) == 'number' and ncnt >= 1 then
-                local ok_p, p = pcall(sr.Unit.world_position, u, 1)
-                if ok_p and p ~= nil then
-                    local x, y, z = v3_xyz(sr, p)
-                    if x ~= nil and math.abs(z - az) < 0.25
-                        and not (math.abs(x) < 0.02 and math.abs(y - 15.50) < 0.02) then
-                        local dx, dy = x - ax, y - ay
-                        local r = math.sqrt(dx * dx + dy * dy)
-                        if r >= 0.05 and r <= 2.80 then
-                            rads[#rads + 1] = r
+        if u ~= anchor_u then
+            local ok_al, alive = pcall(sr.Unit.alive, u)
+            if ok_al and alive then
+                local ok_n, ncnt = pcall(sr.Unit.num_scene_graph_items, u)
+                if ok_n and type(ncnt) == 'number' and ncnt >= 1 then
+                    local ok_p, p = pcall(sr.Unit.world_position, u, 1)
+                    if ok_p and p ~= nil then
+                        local x, y, z = v3_xyz(sr, p)
+                        if x ~= nil then
+                            local dz = z - az
+                            if math.abs(dz) < 0.25
+                                and not (math.abs(x) < 0.02 and math.abs(y - 15.50) < 0.02) then
+                                local dx, dy = x - ax, y - ay
+                                local r = math.sqrt(dx * dx + dy * dy)
+                                if r >= 0.05 and r <= 2.80 then
+                                    rads[#rads + 1] = r
+                                    -- Exact hologram prop filter: real hologram rocks/buildings sit flat
+                                    -- on the disc (|dz| <= 0.12), while bridge/Hellpod/player clutter sits
+                                    -- at |dz| >= 0.23 or cnt == 1.
+                                    if has_res_name and math.abs(dz) <= 0.12 then
+                                        local ok_r, rn = pcall(sr.Unit.resource_name, u)
+                                        if ok_r and rn ~= nil then
+                                            local rk = tostring(rn)
+                                            local g = by_res[rk]
+                                            if not g then
+                                                g = { cnt = 0, max_r = r }
+                                                by_res[rk] = g
+                                            end
+                                            g.cnt = g.cnt + 1
+                                            if r > g.max_r then g.max_r = r end
+                                        end
+                                    end
+                                end
+                            end
                         end
                     end
                 end
@@ -1309,15 +1344,27 @@ local function scan_ship_hologram(sr, world)
             zoom = zoomed and SHIP_HOLO_LOADOUT_ZOOM or 1.0
         end
         local norm_r = span_r / zoom
+        -- Compute exact continuous max_r from flat hologram prop groups (cnt >= 4, r_norm <= 1.32)
+        local exact_max_r, exact_cnt = 0, 0
+        for _, g in pairs(by_res) do
+            if g.cnt >= 4 then
+                local rn = g.max_r / zoom
+                if rn >= 0.25 and rn <= 1.32 then
+                    exact_cnt = exact_cnt + g.cnt
+                    if rn > exact_max_r then exact_max_r = rn end
+                end
+            end
+        end
+        if exact_cnt < 15 then exact_max_r = nil end
         if is_debug_enabled() and SCAN_LOG_PATH then
-            local sig = string.format('%.2f:%.2f:%.2f:%s', az, span_r, zoom, zoomed and 'Z' or 'U')
+            local sig = string.format('%.2f:%.3f:%.2f:%s', az, exact_max_r or norm_r, zoom, zoomed and 'Z' or 'U')
             if sig ~= state.last_holo_log_sig then
                 state.last_holo_log_sig = sig
                 local hpath = string.gsub(SCAN_LOG_PATH, 'last_scan%.log$', 'ship_holo.log')
                 local ok_f, f = pcall(io.open, hpath, 'a')
                 if ok_f and f then
-                    f:write(string.format('%s | az=%.3f zoom=%.3f r96=%.3f rawmax=%.3f norm=%.3f cnt=%d tag=%s\n',
-                        os.date('%H:%M:%S'), az, zoom, span_r, rads[cnt], norm_r, cnt, zoomed and 'Z' or 'U'))
+                    f:write(string.format('%s | az=%.3f zoom=%.3f exact=%.3f(%d) r96=%.3f norm=%.3f cnt=%d tag=%s\n',
+                        os.date('%H:%M:%S'), az, zoom, exact_max_r or 0, exact_cnt, span_r, norm_r, cnt, zoomed and 'Z' or 'U'))
                     f:close()
                 end
             end
@@ -1326,6 +1373,7 @@ local function scan_ship_hologram(sr, world)
             -- Never let a zoomed Loadout reading overwrite a clean unzoomed Drop-Zone reading for the same mission.
             if (not zoomed) or state.holo_norm_r == nil or state.holo_zoomed then
                 state.holo_norm_r = norm_r
+                state.holo_exact_max_r = exact_max_r
                 state.holo_cnt = cnt
                 state.holo_zoomed = zoomed
             end
@@ -1350,9 +1398,14 @@ local function detect_map_size_from_world(sr, world)
         end
     end
 
-    -- Evaluate zoom-normalized ship hologram pre-detection (works on Drop-Zone AND Loadout/SOS)
+    -- Evaluate zoom-normalized ship hologram pre-detection (works on Drop-Zone AND Loadout/SOS):
+    -- Prefer exact continuous max_r from flat hologram prop groups (|dz| <= 0.12, cnt >= 4),
+    -- falling back to bucketed r96 classification if resource_name filtering had too few hits.
     local holo_half, holo_edge = nil, nil
-    if type(state.holo_norm_r) == 'number' and state.holo_norm_r > 0.15 then
+    if type(state.holo_exact_max_r) == 'number' and state.holo_exact_max_r >= 0.25 then
+        holo_half = holo_max_r_to_half(state.holo_exact_max_r)
+        holo_edge = math.floor(state.holo_exact_max_r * 100 + 0.5)
+    elseif type(state.holo_norm_r) == 'number' and state.holo_norm_r > 0.15 then
         holo_half = classify_holo_radius(state.holo_norm_r)
         holo_edge = math.floor(state.holo_norm_r * 100 + 0.5)
     end
@@ -2065,6 +2118,7 @@ local mod = {
     _cluster_points = cluster_points,
     _classify_map_size_hist = classify_map_size_hist,
     _classify_holo_radius = classify_holo_radius,
+    _holo_max_r_to_half = holo_max_r_to_half,
     _record_destroyed = record_destroyed,
     _is_unit_destroyed = is_unit_destroyed,
     _inspect_unit_meshes = inspect_unit_meshes,
@@ -2134,6 +2188,7 @@ function mod.on_update(ctx, dt)
         end
         if state.in_mission then
             state.holo_norm_r = nil
+            state.holo_exact_max_r = nil
             state.holo_cnt = 0
             state.holo_zoomed = false
             state.holo_prev_az = nil
