@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.2 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.3 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.2'
+local VERSION = '2.15.3'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -58,10 +58,11 @@ local CITY_SIGNATURE_HASHES = {
 }
 -- Universal playable-area 1-mesh gameplay prop (strictly bounded inside playable circle across factions)
 local PLAYABLE_RULER_HASH = 'be100e137a1b7672'
--- Super Destroyer hologram table center anchor; z<20.50 = Drop-Zone Selection (1.0x),
--- z>=20.50 = Loadout / SOS zoomed-in (1.693x). Normalizing span/2 by zoom yields exact map radius.
+-- Super Destroyer hologram table center anchor:
+-- Native world_pose scale is 6.6000 (unzoomed Drop-Zone) and 11.0000 (zoomed Loadout / SOS, exact 5/3x).
 local SHIP_HOLO_ANCHOR_HASH = '4bacf7ef893546f9'
-local SHIP_HOLO_LOADOUT_ZOOM = 1.70
+local SHIP_HOLO_BASE_SCALE = 6.6
+local SHIP_HOLO_LOADOUT_ZOOM = 11.0 / 6.6
 local CURSOR_DISC_RADIUS = 200.0 -- exact native: 448.0 * 0.5 - 24.0 = 200.0px
 
 -- Exact 3 vanilla zoom scales & 2-stage pan pipeline (mouse_smoothing_frames + pan_speed ramp)
@@ -392,22 +393,25 @@ end
 
 local function check_wrist_pad(sr, u)
     local ok_h, has_sm = pcall(sr.Unit.has_animation_state_machine, u)
-    if not ok_h or not has_sm then return false end
+    if not ok_h or not has_sm then return false, false end
     local res = {pcall(sr.Unit.animation_get_state, u)}
-    if not res[1] then return false end
-    local l11, l27 = res[11 + 2], res[27 + 2]
+    if not res[1] then return false, false end
+    local l9, l10, l11, l27 = res[9 + 2], res[10 + 2], res[11 + 2], res[27 + 2]
     -- Standing/crouching: L11=3(opening)/5(open), L27=5
     -- Prone:              L11=6(opening)/8(open), L27=5
     -- First frame of close (any stance): L27 drops 5 -> 2 immediately.
-    return (l27 == 5) and (l11 == 5 or l11 == 8 or l11 == 3 or l11 == 6)
+    local wrist_open = (l27 == 5) and (l11 == 5 or l11 == 8 or l11 == 3 or l11 == 6)
+    -- Seated inside vehicle (FRV / Exosuit / Tank): L9=294, L10=688 (no wrist-pad animation)
+    local in_vehicle = (l9 == 294 and l10 == 688)
+    return wrist_open, in_vehicle
 end
 
 local function is_minimap_open(sr, world, pl)
-    if pl ~= nil and not pl.alive then return false end
+    if pl ~= nil and not pl.alive then return false, false end
     local ok_id, id64 = pcall(sr.IdString64.from_hex, PLAYER_HASH)
-    if not ok_id or id64 == nil then return false end
+    if not ok_id or id64 == nil then return false, false end
     local ok_u, list = pcall(sr.World.units_by_resource, world, id64)
-    if not ok_u or type(list) ~= 'table' then return false end
+    if not ok_u or type(list) ~= 'table' then return false, false end
 
     local want_uid = pl and pl.unit or nil
     local px, py = pl and pl.x or nil, pl and pl.y or nil
@@ -441,10 +445,13 @@ local function is_minimap_open(sr, world, pl)
     end
 
     local pool = (#near_list > 0) and near_list or all_alive
+    local any_veh = false
     for _, u in ipairs(pool) do
-        if check_wrist_pad(sr, u) then return true end
+        local w_open, in_veh = check_wrist_pad(sr, u)
+        if w_open then return true, in_veh end
+        if in_veh then any_veh = true end
     end
-    return false
+    return false, any_veh
 end
 
 local function cluster_points(points, link_dist)
@@ -1181,11 +1188,11 @@ local function classify_holo_radius(norm_r)
     --   360m Colony    -> 1.030m (366/1.030 = 355.3) | 400m Wilderness -> 1.205m (unzoomed) / 1.208m (zoomed).
     -- Note: 350m Mega-City is detected authoritatively by is_mega_city_world().
     if type(norm_r) ~= 'number' or norm_r <= 0.10 then return nil end
-    if norm_r < 0.45 then return MAP_150_HALF
-    elseif norm_r < 0.72 then return MAP_225_HALF
-    elseif norm_r < 0.82 then return MAP_280_HALF
-    elseif norm_r < 0.90 then return MAP_300_HALF
-    elseif norm_r < 0.98 then return MAP_333_HALF
+    if norm_r < 0.48 then return MAP_150_HALF
+    elseif norm_r < 0.78 then return MAP_225_HALF
+    elseif norm_r < 0.90 then return MAP_280_HALF
+    elseif norm_r < 0.99 then return MAP_300_HALF
+    elseif norm_r < 1.05 then return MAP_333_HALF
     elseif norm_r < 1.15 then return MAP_360_HALF
     else return MAP_WORLD_HALF end
 end
@@ -1201,7 +1208,7 @@ local function scan_ship_hologram(sr, world)
     if not ok_id or id64 == nil then return end
     local ok_a, anchors = pcall(sr.World.units_by_resource, world, id64)
     if not ok_a or type(anchors) ~= 'table' then return end
-    local ax, ay, az = nil, nil, nil
+    local anchor_u, ax, ay, az = nil, nil, nil, nil
     for _, u in pairs(anchors) do
         local ok_al, alive = pcall(sr.Unit.alive, u)
         if ok_al and alive then
@@ -1210,12 +1217,28 @@ local function scan_ship_hologram(sr, world)
                 local ok_p, p = pcall(sr.Unit.world_position, u, 1)
                 if ok_p and p ~= nil then
                     local x, y, z = v3_xyz(sr, p)
-                    if x ~= nil then ax, ay, az = x, y, z; break end
+                    if x ~= nil then anchor_u, ax, ay, az = u, x, y, z; break end
                 end
             end
         end
     end
     if ax == nil then return end
+
+    -- Read exact instantaneous zoom multiplier from anchor world_pose scale (6.6 -> 1.0x, 11.0 -> 5/3x)
+    local pose_zoom = nil
+    if anchor_u ~= nil and type(sr.Unit.world_pose) == 'function'
+        and type(sr.Matrix4x4) == 'table' and type(sr.Matrix4x4.scale) == 'function' then
+        local ok_wp, pose = pcall(sr.Unit.world_pose, anchor_u, 1)
+        if ok_wp and pose ~= nil then
+            local ok_sc, sv = pcall(sr.Matrix4x4.scale, pose)
+            if ok_sc and sv ~= nil then
+                local sx = v3_xyz(sr, sv)
+                if type(sx) == 'number' and sx > 1.0 and sx < 30.0 then
+                    pose_zoom = sx / SHIP_HOLO_BASE_SCALE
+                end
+            end
+        end
+    end
 
     -- Settled-state detector (no hardcoded planet-altitude thresholds):
     -- Wait until anchor height az > 19.8 stays within +-0.005m for 2 consecutive ticks.
@@ -1266,28 +1289,35 @@ local function scan_ship_hologram(sr, world)
         local trim = math.max(8, math.floor(cnt * 0.04))
         local idx = math.max(1, cnt - trim)
         local span_r = rads[idx]
-        -- Classify unzoomed vs zoomed from relative settled height (or span_r > 1.45m on SOS join)
+        -- Exact zoom factor: prefer live anchor world_pose scale (6.6 -> 1.0x, 11.0 -> 5/3x),
+        -- falling back to relative settled height when world_pose is unavailable.
         local zoomed = false
-        if state.holo_min_az ~= nil and az >= state.holo_min_az + 0.12 then
-            zoomed = true
-        elseif span_r > 1.45 then
-            zoomed = true
+        local zoom = 1.0
+        if pose_zoom ~= nil then
+            zoom = pose_zoom
+            zoomed = (pose_zoom > 1.15)
         else
-            if state.holo_min_az == nil or az < state.holo_min_az then
-                state.holo_min_az = az
+            if state.holo_min_az ~= nil and az >= state.holo_min_az + 0.12 then
+                zoomed = true
+            elseif span_r > 1.45 then
+                zoomed = true
+            else
+                if state.holo_min_az == nil or az < state.holo_min_az then
+                    state.holo_min_az = az
+                end
             end
+            zoom = zoomed and SHIP_HOLO_LOADOUT_ZOOM or 1.0
         end
-        local zoom = zoomed and SHIP_HOLO_LOADOUT_ZOOM or 1.0
         local norm_r = span_r / zoom
         if is_debug_enabled() and SCAN_LOG_PATH then
-            local sig = string.format('%.2f:%.2f:%s', az, span_r, zoomed and 'Z' or 'U')
+            local sig = string.format('%.2f:%.2f:%.2f:%s', az, span_r, zoom, zoomed and 'Z' or 'U')
             if sig ~= state.last_holo_log_sig then
                 state.last_holo_log_sig = sig
                 local hpath = string.gsub(SCAN_LOG_PATH, 'last_scan%.log$', 'ship_holo.log')
                 local ok_f, f = pcall(io.open, hpath, 'a')
                 if ok_f and f then
-                    f:write(string.format('%s | az=%.3f r96=%.3f rawmax=%.3f norm=%.3f cnt=%d tag=%s\n',
-                        os.date('%H:%M:%S'), az, span_r, rads[cnt], norm_r, cnt, zoomed and 'Z' or 'U'))
+                    f:write(string.format('%s | az=%.3f zoom=%.3f r96=%.3f rawmax=%.3f norm=%.3f cnt=%d tag=%s\n',
+                        os.date('%H:%M:%S'), az, zoom, span_r, rads[cnt], norm_r, cnt, zoomed and 'Z' or 'U'))
                     f:close()
                 end
             end
@@ -1373,6 +1403,7 @@ local function detect_map_size_from_world(sr, world)
                     --   400m Normal -> max_r >= 350   (live samples: W:399 on 400m maps)
                     local half
                     if max_r < 215 then half = MAP_225_HALF
+                    elseif max_r < 255 then half = MAP_280_HALF
                     elseif max_r < 285 then half = MAP_300_HALF
                     elseif max_r < 350 then half = MAP_360_HALF
                     else half = MAP_WORLD_HALF end
@@ -1521,11 +1552,13 @@ local function init_inputs(sr)
         if not ok5 or not k5 then
             ok5, k5 = pcall(K.button_index, 'escape')
         end
+        local ok6, k6 = pcall(K.button_index, 'tab')
         state.key_lbracket = (ok1 and k1) or false
         state.key_rbracket = (ok2 and k2) or false
         state.key_zero = (ok3 and k3) or false
         state.key_f9 = (ok4 and k4) or false
         state.key_esc = (ok5 and k5) or false
+        state.key_tab = (ok6 and k6) or false
     end
 end
 
@@ -1634,6 +1667,34 @@ local function dump_nearby_units(sr, world, px, py)
     if not f then return end
     f:write(string.format('=== F9 Nearby Dump | ts=%s | pl=(%.1f,%.1f) | total=%d ===\n',
         os.date('%Y-%m-%d %H:%M:%S'), px, py, #near))
+    -- Also dump local player's animation state layers (for verifying vehicle/mech/turret minimap gestures)
+    pcall(function()
+        local ok_id, pid64 = pcall(sr.IdString64.from_hex, PLAYER_HASH)
+        if ok_id and pid64 ~= nil then
+            local ok_ul, plist = pcall(sr.World.units_by_resource, world, pid64)
+            if ok_ul and type(plist) == 'table' then
+                local pl_now = player_info()
+                for _, pu in pairs(plist) do
+                    local ok_al, alive = pcall(sr.Unit.alive, pu)
+                    if ok_al and alive then
+                        local ux, uy = unit_pos(sr, pu, 'player')
+                        local d = (ux and uy) and math.sqrt((ux - px)^2 + (uy - py)^2) or 999
+                        if d < 15.0 then
+                            local res = {pcall(sr.Unit.animation_get_state, pu)}
+                            local parts = {}
+                            if res[1] then
+                                for k = 2, #res do
+                                    parts[#parts + 1] = string.format('L%d=%s', k - 2, tostring(res[k]))
+                                end
+                            end
+                            f:write(string.format('  [PLAYER_ANIM d=%.1fm uid=%s] %s\n',
+                                d, tostring(pl_now and pl_now.unit), table.concat(parts, ' ')))
+                        end
+                    end
+                end
+            end
+        end
+    end)
     local seen = {}
     local shown = 0
     for i = 1, #near do
@@ -2081,6 +2142,7 @@ function mod.on_update(ctx, dt)
         end
         state.in_mission = false
         state.esc_open = false
+        state.veh_map_open = false
         state.prev_wrist_open = false
         state.prev_cur_x, state.prev_cur_y = nil, nil
         state.size_detected = false
@@ -2148,7 +2210,16 @@ function mod.on_update(ctx, dt)
         end
     end
 
-    local open = is_minimap_open(sr, world, pl)
+    local wrist_open, in_vehicle = is_minimap_open(sr, world, pl)
+    if not in_vehicle or (pl ~= nil and not pl.alive) then
+        state.veh_map_open = false
+    elseif (not state.esc_open) and state.key_tab and type(sr.Keyboard) == 'table' and type(sr.Keyboard.pressed) == 'function' then
+        local ok_t, tab_p = pcall(sr.Keyboard.pressed, state.key_tab)
+        if ok_t and tab_p then
+            state.veh_map_open = not state.veh_map_open
+        end
+    end
+    local open = wrist_open or (in_vehicle and state.veh_map_open)
     update_esc_menu_state(sr, open)
     if state.esc_open then open = false end
 

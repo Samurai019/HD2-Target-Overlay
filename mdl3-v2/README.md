@@ -29,8 +29,8 @@
 
 ### 方式一：使用 Mod 管理器导入（推荐，支持 Arsenal / HD2ModManager）
 1. 确保已在管理器中安装并启用 **MDL3 (3.6.0+)** 与 **HD2 Data Hub (0.7.5+)**。
-2. 从 [Releases](https://github.com/Samurai019/HD2-Target-Overlay/releases) 下载 `Target-Overlay-2.15.2-MDL3.zip`。
-3. 直接将该 ZIP 导入 **Arsenal** 或 **HD2ModManager**，勾选 `Target Overlay 2.15.2` 选项。
+2. 从 [Releases](https://github.com/Samurai019/HD2-Target-Overlay/releases) 下载 `Target-Overlay-2.15.3-MDL3.zip`。
+3. 直接将该 ZIP 导入 **Arsenal** 或 **HD2ModManager**，勾选 `Target Overlay 2.15.3` 选项。
 4. **注意部署顺序**：请确保 **MDL3.6 位于最高优先级（最后部署）**，然后点击 Deploy 并启动游戏。
 5. 若之前手动放过散装版 `Mods\TargetOverlay2\mod.lua`，请先删除或关闭，避免重复加载。
 

@@ -1,9 +1,9 @@
 # HD2 Target Overlay
 
 《绝地潜兵 2》（Helldivers 2）小地图目标标记 Mod。  
-当前主线版本：**v2.15.2（MDL3 纯 Lua 5.1 版）** — **零 FFI、零内存读取**，完全基于原生 Stingray API + `MDL3.gui` + `HD2Data`，适配最新游戏版本。
+当前主线版本：**v2.15.3（MDL3 纯 Lua 5.1 版）** — **零 FFI、零内存读取**，完全基于原生 Stingray API + `MDL3.gui` + `HD2Data`，适配最新游戏版本。
 
-- **最新版本下载**：[Target-Overlay-2.15.2-MDL3.zip](https://github.com/Samurai019/HD2-Target-Overlay/releases/latest)
+- **最新版本下载**：[Target-Overlay-2.15.3-MDL3.zip](https://github.com/Samurai019/HD2-Target-Overlay/releases/latest)
 - **全部发布记录**：[GitHub Releases](https://github.com/Samurai019/HD2-Target-Overlay/releases)
 
 ---
@@ -21,8 +21,8 @@
 
 ### 核心特性
 - **零漂移原版小地图物理复刻**：精确复刻 3 档缩放（全图 / `1.5x` / `3.0x`）、`0.35s` 五次缓动、独立 X/Y 方形边缘限位、圆角正方形光标边界、全局每帧 3 帧鼠标平滑 EMA、右键按住时长与加速爬坡，高速甩动鼠标全程与原版光标锁死。
-- **舰船全息地图桌精准测图 + 多级兜底**：在超级驱逐舰准备界面即可自动识别任务地图精确半径（150m / 225m / 282m / 301m / 333m / 350m 巨城 / 400m 野外），任务内叠加模式/指纹/密度/目标包络多重校验。
-- **全姿态开关跟随与 ESC 菜单兼容**：基于潜兵腕表动画状态机精确判断开/关（支持站姿、蹲姿、趴姿，冲刺/受击/开火首帧瞬隐），并自动适配弹出动画延迟与 ESC 暂停菜单自动隐藏恢复。
+- **舰船全息地图桌精准测图 + 多级兜底**：在超级驱逐舰准备界面即可自动识别任务地图精确半径（127m / 225m / 282m / 301m / 360m / 400m），采用 `Unit.world_pose` 实时读取精确缩放比（`6.6 / 11.0`）并结合任务内标尺多重校验。
+- **全姿态 & 全载具开关跟随与 ESC 菜单兼容**：步行态基于潜兵腕表动画状态机精确判断开/关（支持站姿、蹲姿、趴姿，冲刺/受击/开火首帧瞬隐）；驾驶载具（FRV 侦察车 / 机甲 / 坦克）自动切换至载具模式并支持 `Tab` 开关与离车/死亡/离局自动重置。
 - **三档按需重绘优化**：全图/静止 0 Hz，走动 15 Hz，缩放/拖动满帧流畅。
 - **独立持久化设置菜单**：集成于 `ESC → MDL3 → MOD 设置 → Target Overlay`，同步保存至 `%LOCALAPPDATA%\MDL\Helldivers2\TargetOverlay2.cfg`，重启不丢失。
 
@@ -39,8 +39,8 @@
 
 ### 方式一：使用 Mod 管理器导入（推荐，支持 Arsenal / HD2ModManager）
 1. 确保已在管理器中安装并启用 **MDL3 (`3.6.0+`)** 与 **HD2 Data Hub (`0.7.5+`)**。
-2. 从 [Releases](https://github.com/Samurai019/HD2-Target-Overlay/releases/latest) 下载 `Target-Overlay-2.15.2-MDL3.zip`。
-3. 直接将该 ZIP 导入 **Arsenal** 或 **HD2ModManager**，勾选 `Target Overlay 2.15.2`。
+2. 从 [Releases](https://github.com/Samurai019/HD2-Target-Overlay/releases/latest) 下载 `Target-Overlay-2.15.3-MDL3.zip`。
+3. 直接将该 ZIP 导入 **Arsenal** 或 **HD2ModManager**，勾选 `Target Overlay 2.15.3`。
 4. **部署顺序**：确保 **MDL3.6 位于最高优先级（最后部署）**，点击 Deploy 后启动游戏。
 5. 若此前手动放过散装实时版 `Mods\TargetOverlay2\mod.lua`，请先移除或禁用，避免重复加载。
 
