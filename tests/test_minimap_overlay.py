@@ -366,6 +366,75 @@ class MinimapOverlayTests(unittest.TestCase):
         finally:
             os.unlink(tmp_cfg)
 
+    def test_resilient_config_persistence_and_no_clobber(self):
+        import tempfile
+        menu_step = self.mod[b'_menu_step']
+        st = self.mod[b'_state']
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / 'TargetOverlay2.cfg'
+            pending_path = Path(td) / 'TargetOverlay2.cfg.pending'
+            # 1. Seed legacy v2.15.5 format (no generation markers)
+            cfg_path.write_text('discover_radius=25\nmedals=true\n', encoding='utf-8')
+            st[b'config_path'] = str(cfg_path).encode('utf-8')
+            st[b'disk_options'] = None
+            st[b'options_menu'] = None
+
+            # Host menu WITHOUT menu.set() and stubbornly returning 35 on get():
+            # Differential poll must NOT clobber saved discover_radius=25 back to 35!
+            stubborn_menu = self.lua.eval('''(function()
+                local reg, cbs = {}, {}
+                return {
+                    api = 1,
+                    reg = reg,
+                    register_option = function(id, cfg) reg[id] = cfg; return true end,
+                    on_change = function(id, fn) cbs[id] = fn; return true end,
+                    get = function(id)
+                        if id == 'astla.target_overlay.discover_radius' then return 35 end
+                        if id == 'astla.target_overlay.medals' then return false end
+                        return reg[id] and reg[id].default
+                    end,
+                }
+            end)()''')
+            menu_step(stubborn_menu)
+            # Pre-populated default must carry the disk value directly into register_option
+            self.assertEqual(int(stubborn_menu[b'reg'][b'astla.target_overlay.discover_radius'][b'default']), 25)
+            self.assertTrue(bool(stubborn_menu[b'reg'][b'astla.target_overlay.medals'][b'default']))
+            # Multiple subsequent polls must never overwrite saved disk value with stubborn 35
+            for _ in range(5):
+                menu_step(stubborn_menu)
+            self.assertEqual(int(st[b'options'][b'discover_radius']), 25)
+            self.assertTrue(bool(st[b'options'][b'medals']))
+
+            # 2. Dual-file rotation & truncated-write fallback
+            good_menu = self.lua.eval('''(function()
+                local vals, cbs = {}, {}
+                return {
+                    api = 1,
+                    register_option = function(id, cfg) vals[id] = cfg.default; return true end,
+                    on_change = function(id, fn) cbs[id] = fn; return true end,
+                    get = function(id) return vals[id] end,
+                    set = function(id, v) vals[id] = v; return true end,
+                    trigger = function(id, v) vals[id] = v; if cbs[id] then cbs[id](v) end end,
+                }
+            end)()''')
+            st[b'options_menu'] = None
+            menu_step(good_menu)
+            # Save #1 (gen=1) -> writes .pending (since active_path was cfg_path)
+            good_menu[b'trigger'](b'astla.target_overlay.discover_radius', 30)
+            self.assertTrue(pending_path.exists())
+            self.assertIn('generation=1', pending_path.read_text(encoding='utf-8'))
+            self.assertIn('end_generation=1', pending_path.read_text(encoding='utf-8'))
+            # Save #2 (gen=2) -> rotates back to cfg_path
+            good_menu[b'trigger'](b'astla.target_overlay.discover_radius', 20)
+            self.assertIn('generation=2', cfg_path.read_text(encoding='utf-8'))
+            # Corrupt gen=2 (truncate footer) -> reload must safely recover gen=1 (30)!
+            cfg_path.write_text('generation=2\ndiscover_radius=20\n', encoding='utf-8')
+            st[b'disk_options'] = None
+            st[b'options_menu'] = None
+            menu_step(good_menu)
+            self.assertEqual(int(st[b'options'][b'discover_radius']), 30)
+            st[b'config_path'] = None
+
     def test_mod_manager_zip_package_format(self):
         import json, re, struct, zipfile
         mod_src = (ROOT / 'mdl3-v2' / 'mod.lua').read_bytes()

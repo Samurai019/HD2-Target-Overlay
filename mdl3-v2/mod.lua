@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.5 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.6 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,17 +12,24 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.5'
+local VERSION = '2.15.6'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
+local CONFIG_FILENAME = 'TargetOverlay2.cfg'
 local CONFIG_PATH = nil
 local SCAN_LOG_PATH = nil
 local NEARBY_LOG_PATH = nil
 do
-    local appdata = os.getenv('LOCALAPPDATA') or ''
+    local ok_g, appdata = pcall(function()
+        if type(os) == 'table' and type(os.getenv) == 'function' then
+            return os.getenv('LOCALAPPDATA') or ''
+        end
+        return ''
+    end)
+    appdata = (ok_g and type(appdata) == 'string') and appdata or ''
     if appdata ~= '' then
-        CONFIG_PATH = appdata .. '\\MDL\\Helldivers2\\TargetOverlay2.cfg'
+        CONFIG_PATH = appdata .. '\\MDL\\Helldivers2\\' .. CONFIG_FILENAME
         SCAN_LOG_PATH = appdata .. '\\MDL\\Helldivers2\\Mods\\TargetOverlay2\\last_scan.log'
         NEARBY_LOG_PATH = appdata .. '\\MDL\\Helldivers2\\Mods\\TargetOverlay2\\nearby_f9.log'
     end
@@ -227,6 +234,9 @@ local state = {
     options = default_options(),
     disk_options = nil,
     config_path = CONFIG_PATH,
+    config_active_path = nil,
+    config_generation = 0,
+    config_dirty = false,
     options_menu = nil,
     option_links = {},
     accum = 0,
@@ -742,56 +752,176 @@ local function option_spec_by_key(key)
     return nil
 end
 
-local function load_options_from_disk()
+local function build_config_paths()
+    local cp = state.config_path
+    -- Explicit empty string disables disk I/O (used by pure-memory unit tests).
+    if cp == '' then return {} end
+    -- Explicit custom path (e.g. unit test tempdir) uses only that path.
+    if type(cp) == 'string' and cp ~= CONFIG_PATH then
+        return { cp }
+    end
+    local paths, seen = {}, {}
+    local function add_env(env_name, tail)
+        if type(os) ~= 'table' or type(os.getenv) ~= 'function' then return end
+        local ok, base = pcall(os.getenv, env_name)
+        if not ok or type(base) ~= 'string' or base == '' then return end
+        local clean = base:gsub('\\', '/'):gsub('/+$', '')
+        local full = clean .. tail .. '/' .. CONFIG_FILENAME
+        if not seen[full] then
+            paths[#paths + 1] = full
+            seen[full] = true
+        end
+    end
+    -- 6-tier fallback: Arrowhead/Helldivers2 (guaranteed to exist for all HD2 players) first,
+    -- followed by legacy MDL/Helldivers2, PROGRAMDATA, and Temp directories.
+    add_env('APPDATA', '/Arrowhead/Helldivers2')
+    add_env('LOCALAPPDATA', '/MDL/Helldivers2')
+    add_env('PROGRAMDATA', '/MDL/Helldivers2')
+    add_env('PROGRAMDATA', '/MDL3')
+    add_env('LOCALAPPDATA', '/Temp')
+    add_env('TEMP', '')
+    return paths
+end
+
+local function read_raw_file(path)
+    if type(io) ~= 'table' or type(io.open) ~= 'function' then return nil end
+    local ok_f, f = pcall(io.open, path, 'rb')
+    if not ok_f or not f then return nil end
+    local ok_r, body = pcall(f.read, f, '*a')
+    local ok_c, closed = pcall(f.close, f)
+    if ok_r and ok_c and closed ~= false and type(body) == 'string' then
+        return body
+    end
+    return nil
+end
+
+local function write_verified_file(path, body)
+    if type(io) ~= 'table' or type(io.open) ~= 'function' then return false end
+    local ok_f, f = pcall(io.open, path, 'wb')
+    if not ok_f or not f then return false end
+    local ok_w, res_w = pcall(f.write, f, body)
+    local ok_fl, res_fl = pcall(f.flush, f)
+    local ok_c, res_c = pcall(f.close, f)
+    if not (ok_w and res_w and ok_fl and res_fl ~= false and ok_c and res_c ~= false) then
+        return false
+    end
+    return read_raw_file(path) == body
+end
+
+local function parse_options_body(body)
+    if type(body) ~= 'string' or body == '' then return nil, nil end
     local loaded = {}
-    local path = state.config_path
-    if type(path) ~= 'string' or path == '' then return loaded end
-    local ok_f, f = pcall(io.open, path, 'r')
-    if not ok_f or not f then return loaded end
-    pcall(function()
-        for line in f:lines() do
-            local k, v = string.match(line, '^%s*([%w_]+)%s*=%s*(.-)%s*$')
-            if k and v then
+    local count = 0
+    local gen_start, gen_end = nil, nil
+    for line in string.gmatch(body, '[^\r\n]+') do
+        local k, v = string.match(line, '^%s*([%w_]+)%s*=%s*(.-)%s*$')
+        if k and v then
+            if k == 'generation' then
+                gen_start = tonumber(v)
+            elseif k == 'end_generation' then
+                gen_end = tonumber(v)
+            else
                 local spec = option_spec_by_key(k)
                 if spec then
                     if spec.type == 'slider' then
                         local num = tonumber(v)
                         if num ~= nil and num == num and num >= (spec.min or 1) and num <= (spec.max or 100) then
                             loaded[k] = num
+                            count = count + 1
                         end
                     else
                         if v == 'true' or v == '1' then
                             loaded[k] = true
+                            count = count + 1
                         elseif v == 'false' or v == '0' then
                             loaded[k] = false
+                            count = count + 1
                         end
                     end
                 end
             end
         end
-    end)
-    pcall(function() f:close() end)
-    return loaded
+    end
+    if count == 0 then return nil, nil end
+    if gen_start ~= nil or gen_end ~= nil then
+        -- Versioned format: require matching header/footer generation to reject truncated writes.
+        if type(gen_start) ~= 'number' or gen_start < 1 or gen_start ~= gen_end then
+            return nil, nil
+        end
+        return gen_start, loaded
+    end
+    -- Legacy v2.15.5 and earlier format (no generation marker): accept as generation 0.
+    return 0, loaded
+end
+
+local function load_options_from_disk()
+    local best_gen = -1
+    local best_loaded = {}
+    local best_path = nil
+    local paths = build_config_paths()
+    for _, base in ipairs(paths) do
+        for _, path in ipairs({ base, base .. '.pending' }) do
+            local gen, loaded = parse_options_body(read_raw_file(path))
+            if gen ~= nil and gen > best_gen then
+                best_gen = gen
+                best_loaded = loaded
+                best_path = path
+            end
+        end
+    end
+    if best_gen >= 0 then
+        state.config_generation = best_gen
+        state.config_active_path = best_path
+    else
+        state.config_generation = 0
+        state.config_active_path = nil
+    end
+    return best_loaded
 end
 
 local function save_options_to_disk()
-    local path = state.config_path
-    if type(path) ~= 'string' or path == '' or type(state.options) ~= 'table' then return end
-    local ok_f, f = pcall(io.open, path, 'w')
-    if not ok_f or not f then return end
-    pcall(function()
-        for _, spec in ipairs(OPTION_SPECS) do
-            local val = state.options[spec.key]
-            if val ~= nil then
-                f:write(spec.key .. '=' .. tostring(val) .. '\n')
-            end
+    if type(state.options) ~= 'table' then return false end
+    local paths = build_config_paths()
+    if #paths == 0 then
+        state.config_dirty = false
+        return false
+    end
+    local next_gen = (state.config_generation or 0) + 1
+    local lines = { 'generation=' .. tostring(next_gen) }
+    for _, spec in ipairs(OPTION_SPECS) do
+        local val = state.options[spec.key]
+        if val ~= nil then
+            lines[#lines + 1] = spec.key .. '=' .. tostring(val)
         end
-        f:flush()
-    end)
-    pcall(function() f:close() end)
+    end
+    lines[#lines + 1] = 'end_generation=' .. tostring(next_gen)
+    local body = table.concat(lines, '\n') .. '\n'
+    -- Rotate between primary and .pending so a crash mid-write never corrupts the last good copy.
+    for _, base in ipairs(paths) do
+        local target = (base == state.config_active_path) and (base .. '.pending') or base
+        if write_verified_file(target, body) then
+            state.config_generation = next_gen
+            state.config_active_path = target
+            state.config_dirty = false
+            return true
+        end
+    end
+    state.config_dirty = true
+    return false
+end
+
+local function valid_option_value(spec, value)
+    if spec.type == 'slider' then
+        return type(value) == 'number' and value == value
+            and value >= (spec.min or 1) and value <= (spec.max or 100)
+    end
+    return type(value) == 'boolean'
 end
 
 local function menu_step(menu)
+    if state.config_dirty then
+        save_options_to_disk()
+    end
     if type(menu) ~= 'table' or menu.api ~= 1 or type(menu.register_option) ~= 'function'
         or type(menu.get) ~= 'function' or type(menu.on_change) ~= 'function' then
         return
@@ -807,23 +937,13 @@ local function menu_step(menu)
         state.option_links = {}
     end
     local function apply(spec, value, persist)
-        local changed = false
-        if spec.type == 'slider' then
-            if type(value) == 'number' and value == value and value >= (spec.min or 1) and value <= (spec.max or 100) then
-                if state.options[spec.key] ~= value then
-                    state.options[spec.key] = value
-                    changed = true
-                end
-            end
-        elseif type(value) == 'boolean' and state.options[spec.key] ~= value then
+        if not valid_option_value(spec, value) then return end
+        if state.options[spec.key] ~= value then
             state.options[spec.key] = value
-            changed = true
-        end
-        if changed then
             state.accum = SCAN_INTERVAL
             state.dirty = true
             if persist then
-                if state.disk_options then state.disk_options[spec.key] = state.options[spec.key] end
+                if state.disk_options then state.disk_options[spec.key] = value end
                 save_options_to_disk()
             end
         end
@@ -833,12 +953,14 @@ local function menu_step(menu)
         local link = state.option_links[spec.id]
         if link == nil then
             state.option_links[spec.id] = false
+            local disk_val = state.disk_options and state.disk_options[spec.key]
+            local reg_default = (disk_val ~= nil) and disk_val or spec.default
             local cfg = {
                 type = spec.type or 'toggle',
                 mod = (IS_PACKED_ADDON and spec.section) or 'Target Overlay',
                 label = spec.label,
                 description = spec.description,
-                default = spec.default,
+                default = reg_default,
                 gap = spec.gap,
             }
             if spec.type == 'slider' then
@@ -853,31 +975,79 @@ local function menu_step(menu)
                 if ok_g and cur ~= nil then exists = true end
             end
             if exists then
+                local entry = {
+                    observed = nil,
+                    syncing = false,
+                    pending_sync = false,
+                    sync_attempts = 0,
+                }
                 local opt = spec
-                pcall(menu.on_change, spec.id, function(v) apply(opt, v, true) end)
-                state.option_links[spec.id] = true
+                local initializing = true
+                pcall(menu.on_change, spec.id, function(v)
+                    if initializing or entry.syncing then return end
+                    if valid_option_value(opt, v) then
+                        entry.observed = v
+                        entry.pending_sync = false
+                        apply(opt, v, true)
+                    end
+                end)
+                initializing = false
+                state.option_links[spec.id] = entry
+
                 -- Reconcile ModOptionsMenu with persistent TargetOverlay2.cfg:
-                -- TargetOverlay2.cfg is authoritative whenever present (even when the saved value equals
-                -- spec.default, e.g. hud_curve=0 overriding a stale 50 in MDL3's legacy file).
+                -- TargetOverlay2.cfg is authoritative whenever present.
                 local ok_g, cur = pcall(menu.get, spec.id)
-                local disk_val = state.disk_options and state.disk_options[spec.key]
                 if disk_val ~= nil then
+                    apply(spec, disk_val, false)
                     if (not ok_g) or cur ~= disk_val then
                         if type(menu.set) == 'function' then
+                            entry.syncing = true
                             pcall(menu.set, spec.id, disk_val)
+                            entry.syncing = false
+                            ok_g, cur = pcall(menu.get, spec.id)
+                        end
+                        if (not ok_g) or cur ~= disk_val then
+                            entry.pending_sync = true
+                            entry.sync_attempts = 1
                         end
                     end
-                    apply(spec, disk_val, false)
-                elseif ok_g and cur ~= nil then
+                    entry.observed = (ok_g and valid_option_value(spec, cur)) and cur or nil
+                elseif ok_g and valid_option_value(spec, cur) then
+                    entry.observed = cur
                     apply(spec, cur, false)
                     if cur ~= spec.default then
                         synced_from_menu = true
                     end
                 end
             end
-        elseif link then
+        elseif type(link) == 'table' then
+            -- Retry syncing saved disk value into host menu up to 3 times if menu.set was deferred.
+            if link.pending_sync and type(menu.set) == 'function' then
+                local target_val = state.options[spec.key]
+                link.syncing = true
+                pcall(menu.set, spec.id, target_val)
+                link.syncing = false
+                local ok_s, cur_s = pcall(menu.get, spec.id)
+                if ok_s and valid_option_value(spec, cur_s) then
+                    link.observed = cur_s
+                end
+                link.sync_attempts = (link.sync_attempts or 0) + 1
+                if link.observed == target_val or link.sync_attempts >= 3 then
+                    link.pending_sync = false
+                end
+            end
+            -- Differential poll: ONLY treat menu.get() as a user edit when it changed since
+            -- the last observed host value. Never let an unchanged host default clobber disk!
             local ok, val = pcall(menu.get, spec.id)
-            if ok then apply(spec, val, true) end
+            if ok and valid_option_value(spec, val) then
+                if link.observed == nil then
+                    link.observed = val
+                elseif val ~= link.observed then
+                    link.observed = val
+                    link.pending_sync = false
+                    apply(spec, val, true)
+                end
+            end
         end
     end
     if synced_from_menu then
@@ -2116,6 +2286,9 @@ local function draw_overlay(px_world, py_world)
 end
 
 local function cleanup()
+    if state.config_dirty then
+        pcall(save_options_to_disk)
+    end
     state.enabled = false
     state.map_open = false
     unsubscribe_hub()
