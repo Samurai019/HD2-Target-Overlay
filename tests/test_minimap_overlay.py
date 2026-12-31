@@ -248,6 +248,9 @@ class MinimapOverlayTests(unittest.TestCase):
             self.assertTrue(bool(kind_enabled(b'credit')))
             self.assertTrue(bool(kind_enabled(b'blackbox')))
             self.assertFalse(bool(kind_enabled(b'medal')))
+            self.assertFalse(bool(kind_enabled(b'ammo')))
+            self.assertFalse(bool(kind_enabled(b'stim')))
+            self.assertFalse(bool(kind_enabled(b'grenade')))
             self.assertEqual(int(st[b'options'][b'discover_radius']), 35)
             self.assertFalse(bool(st[b'options'][b'debug_mode']))
             # Trigger live toggle changes -> persisted to TargetOverlay2.cfg

@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.10 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.11 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.10'
+local VERSION = '2.15.11'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -89,6 +89,10 @@ local TARGETS = {
     -- Pickups & Mission Items (black box, ICBM launch codes briefcase, intel/coordinates, SSSD)
     {'credit', 'credit', 'bd6f4de16b9aedcd'},
     {'medal', 'medal', '773c4184e4bad0df'},
+    -- Wild supply crates (discoverables only; excludes player-called Resupply Hellpods)
+    {'ammo_box_discoverable_01', 'ammo', '79ccffd281e3f3a9'},
+    {'health_pack_discoverable_01', 'stim', 'b4ca4c5b922f7965'},
+    {'grenade_box_discoverable_01', 'grenade', '97af34fbf093409c'},
     {'blackbox', 'blackbox', '3de2415ea33b6897'},
     {'briefcase', 'blackbox', '90001feac563d6a1'},
     {'generic_intel', 'blackbox', 'f48e9dec9cc20d8a'},
@@ -167,6 +171,9 @@ local COLORS = {
     credit    = {0, 230, 255, 255},
     medal     = {255, 195, 50, 245},
     blackbox  = {255, 230, 60, 245},
+    ammo      = {255, 234, 128, 235},
+    stim      = {90, 255, 160, 240},
+    grenade   = {165, 225, 75, 235},
     player    = {80, 255, 130, 255},
     outline   = {10, 14, 20, 210},
 }
@@ -197,38 +204,50 @@ local OPTION_SPECS = {
         section = 'Target Overlay',
         label = 'HUD 边距偏移（%，超宽屏自动读取）',
         description = '对应超宽屏HUD左右收拢偏移（0~100%，16:9屏幕无效）。打开游戏时自动读取游戏设置。'},
-    -- 02 地图标记显示
+    -- 02 标记开关
     {key = 'outposts', id = 'astla.target_overlay.outposts', type = 'toggle', default = true,
-        section = '02 地图标记显示', gap = true,
+        section = '02 标记开关', gap = true,
         label = '标记虫巢',
         description = '红色六边形标记虫穴/构筑者/飞碟；追踪虫巢用红星。'},
     {key = 'objectives', id = 'astla.target_overlay.objectives', type = 'toggle', default = true,
-        section = '02 地图标记显示',
+        section = '02 标记开关',
         label = '标记支线',
         description = '白色方块标记未发现的支线，靠近后自动隐藏。'},
     {key = 'credits', id = 'astla.target_overlay.credits', type = 'toggle', default = true,
-        section = '02 地图标记显示',
+        section = '02 标记开关',
         label = '标记蓝币',
         description = '蓝色三角标记超级货币，拾取后自动移除。'},
     {key = 'black_boxes', id = 'astla.target_overlay.black_boxes', type = 'toggle', default = true,
-        section = '02 地图标记显示',
+        section = '02 标记开关',
         label = '标记任务物品',
         description = '黄色斜方块标记黑匣子、情报坐标、导弹发射密码、SSSD硬盘等任务物品。'},
     {key = 'medals', id = 'astla.target_overlay.medals', type = 'toggle', default = false,
-        section = '02 地图标记显示',
+        section = '02 标记开关',
         label = '标记勋章',
         description = '金色圆圈标记勋章（Medal），默认关闭。'},
+    {key = 'ammo_boxes', id = 'astla.target_overlay.ammo_boxes', type = 'toggle', default = false,
+        section = '02 标记开关',
+        label = '标记野生弹药盒',
+        description = '暖金色三发子弹图标标记地图上的野生弹药盒（不含呼叫补给舱），默认关闭。'},
+    {key = 'stim_boxes', id = 'astla.target_overlay.stim_boxes', type = 'toggle', default = false,
+        section = '02 标记开关',
+        label = '标记野生治疗针盒',
+        description = '医疗绿色小十字标记地图上的野生治疗针盒（Stim Crate），默认关闭。'},
+    {key = 'grenade_boxes', id = 'astla.target_overlay.grenade_boxes', type = 'toggle', default = false,
+        section = '02 标记开关',
+        label = '标记野生手雷盒',
+        description = '橄榄绿色手雷图标标记地图上的野生手雷盒（Grenade Box），默认关闭。'},
+    -- 03 进阶与调试
     {key = 'per_spawner', id = 'astla.target_overlay.per_spawner', type = 'toggle', default = true,
-        section = '02 地图标记显示',
+        section = '03 进阶与调试', gap = true,
         label = '逐个标记构筑者/虫穴',
         description = '开：逐个小六边形；关：合并为整片大六边形。'},
     {key = 'discover_radius', id = 'astla.target_overlay.discover_radius', type = 'slider', min = 10, max = 80, step = 5, default = 35,
-        section = '02 地图标记显示',
+        section = '03 进阶与调试',
         label = '支线靠近隐藏距离（米）',
         description = '靠近支线此距离内自动隐藏白框（默认35米）。'},
-    -- 03 调试选项
     {key = 'debug_mode', id = 'astla.target_overlay.debug_mode', type = 'toggle', default = false,
-        section = '03 调试选项', gap = true,
+        section = '03 进阶与调试',
         label = '调试模式',
         description = '显示校准十字/状态栏，并启用F9抓取与扫描日志。'},
 }
@@ -482,7 +501,13 @@ local function is_minimap_open(sr, world, pl)
         end
     end
 
-    local pool = (#near_list > 0) and near_list or all_alive
+    -- If HD2Data provided our local player's unit id or position, NEVER fall back to `all_alive`
+    -- (e.g. while dropping in a Hellpod before our avatar_helldiver spawns), otherwise a teammate
+    -- opening their minimap across the map would flash markers on our screen!
+    if want_uid ~= nil and type(sr.Unit.id) == 'function' then
+        return false, false
+    end
+    local pool = (px ~= nil and py ~= nil) and near_list or ((#all_alive == 1) and all_alive or {})
     local any_veh = false
     for _, u in ipairs(pool) do
         local w_open, in_veh = check_wrist_pad(sr, u)
@@ -1220,12 +1245,16 @@ local function kind_enabled(kind)
     if kind == 'credit' then return o.credits ~= false end
     if kind == 'blackbox' then return o.black_boxes ~= false end
     if kind == 'medal' then return o.medals == true end
+    if kind == 'ammo' then return o.ammo_boxes == true end
+    if kind == 'stim' then return o.stim_boxes == true end
+    if kind == 'grenade' then return o.grenade_boxes == true end
     return true
 end
 
 local function scan_targets(sr, world)
     local raw_outposts = {}
     local raw_objectives = {}
+    local raw_ammo, raw_stim, raw_grenade = {}, {}, {}
     local raw_hits = {}
     local markers = {}
 
@@ -1255,7 +1284,7 @@ local function scan_targets(sr, world)
                                     or DESTROYED_ANIM_MIN_L0[label] ~= nil
                                     or is_debug_enabled()) then
                                     vis, is_done = inspect_unit_meshes(sr, u, label, x, y, false)
-                                elseif kind == 'blackbox' then
+                                elseif kind == 'blackbox' or kind == 'ammo' or kind == 'stim' or kind == 'grenade' then
                                     vis, is_done = inspect_unit_meshes(sr, u, label, x, y, true)
                                 end
                                 if not is_done then
@@ -1268,6 +1297,12 @@ local function scan_targets(sr, world)
                                             has_colony_relay = true
                                         end
                                         raw_objectives[#raw_objectives + 1] = {x = x, y = y, kind = 'objective', label = label}
+                                    elseif kind == 'ammo' then
+                                        raw_ammo[#raw_ammo + 1] = {x = x, y = y, kind = 'ammo', label = label}
+                                    elseif kind == 'stim' then
+                                        raw_stim[#raw_stim + 1] = {x = x, y = y, kind = 'stim', label = label}
+                                    elseif kind == 'grenade' then
+                                        raw_grenade[#raw_grenade + 1] = {x = x, y = y, kind = 'grenade', label = label}
                                     else
                                         markers[#markers + 1] = {x = x, y = y, kind = kind}
                                     end
@@ -1326,12 +1361,20 @@ local function scan_targets(sr, world)
     for _, cl in ipairs(cluster_points(raw_objectives, 30.0)) do
         markers[#markers + 1] = cl
     end
+    for _, cl in ipairs(cluster_points(raw_ammo, 5.0)) do
+        markers[#markers + 1] = cl
+    end
+    for _, cl in ipairs(cluster_points(raw_stim, 5.0)) do
+        markers[#markers + 1] = cl
+    end
+    for _, cl in ipairs(cluster_points(raw_grenade, 5.0)) do
+        markers[#markers + 1] = cl
+    end
 
     state.markers = markers
-    -- Self-correcting map-radius floor: a real gameplay target (outpost/objective/pickup)
-    -- cannot spawn outside the playable circle; if an auto-detected radius is smaller than
-    -- max_target_r + 10m (e.g. 282m map misclassified as 225m), promote to the next tier.
-    if (not state.manual_size) and state.size_detected and #markers > 0 then
+    -- Self-correcting map-radius floor (ONLY for SOS joins with NO War Table exact_max_r):
+    -- Never let coarse tier jumps override any continuous War Table measurement!
+    if (not state.manual_size) and state.size_detected and (state.holo_exact_max_r == nil) and #markers > 0 then
         local max_tr = 0
         for i = 1, #markers do
             local mk = markers[i]
@@ -1780,7 +1823,7 @@ local function detect_map_size_from_world(sr, world)
         local chosen_half, chosen_edge = holo_half, holo_edge
         if diff == 1 and chosen_half < MAP_225_HALF then
             chosen_half, chosen_edge = MAP_225_HALF, world_edge
-        elseif world_half_est ~= nil and (state.holo_cnt or 0) < 80 and chosen_half < world_half_est - 15.0 then
+        elseif world_half_est ~= nil and (state.holo_cnt or 0) < 60 and chosen_half < world_half_est - 20.0 then
             chosen_half, chosen_edge = world_half_est, world_edge
         end
         apply_half(chosen_half, chosen_edge)
@@ -2558,6 +2601,28 @@ local function draw_marker(c, px, py, kind)
     elseif kind == 'blackbox' then
         draw_polygon(c, px, py, 10, 4, 0, 4, out)
         draw_polygon(c, px, py, 10, 4, 0, 2.2, col)
+    elseif kind == 'ammo' then
+        -- Three parallel vertical bullets (|||) matching the native ammo crate emblem
+        for _, ox in ipairs({-3.6, 0.0, 3.6}) do
+            c:line(px + ox, py - 4.8, px + ox, py + 4.8, 3.4, out)
+        end
+        for _, ox in ipairs({-3.6, 0.0, 3.6}) do
+            c:line(px + ox, py - 3.8, px + ox, py + 3.8, 1.8, col)
+        end
+    elseif kind == 'stim' then
+        -- Medical green cross (+)
+        c:line(px - 5.5, py, px + 5.5, py, 3.6, out)
+        c:line(px, py - 5.5, px, py + 5.5, 3.6, out)
+        c:line(px - 4.5, py, px + 4.5, py, 2.0, col)
+        c:line(px, py - 4.5, px, py + 4.5, 2.0, col)
+    elseif kind == 'grenade' then
+        -- Compact grenade silhouette: round body + short fuse neck & T-cap
+        c:circle(px, py + 1.2, 4.4, out, {segments = 14})
+        c:line(px, py - 2.2, px, py - 4.0, 3.6, out)
+        c:line(px - 2.6, py - 3.9, px + 3.0, py - 3.9, 3.0, out)
+        c:circle(px, py + 1.2, 3.3, col, {segments = 14})
+        c:line(px, py - 2.0, px, py - 3.7, 2.0, col)
+        c:line(px - 1.9, py - 3.9, px + 2.3, py - 3.9, 1.5, col)
     elseif kind == 'player' then
         c:line(px - 6, py, px + 6, py, 2, col)
         c:line(px, py - 6, px, py + 6, 2, col)
