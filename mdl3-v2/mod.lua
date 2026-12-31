@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.13 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.14 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.13'
+local VERSION = '2.15.14'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -775,26 +775,61 @@ local GENERIC_RUBBLE_HASHES = {
     [57605601]   = true,  -- g_rubble_LOD2
     [582338729]  = true,  -- g_rubble_LOD3
     [258540151]  = true,  -- g_rubble_LOD4
+    [-847359549] = true,  -- g_rubble_shadow
+}
+local CYBORG_FACTORY_RUBBLE_HASHES = {
+    [1781640891] = true,  -- 0x6a31aebb (rubble LOD0)
+    [1913931745] = true,  -- 0x721447e1 (rubble LOD1)
+    [1280031658] = true,  -- 0x4c4bbbaa (rubble LOD2)
+    [1490802358] = true,  -- 0x58dbd6b6 (rubble LOD3)
+    [-2044831735] = true, -- 0x861e5809 (rubble LOD4)
+}
+local IL_SPAWNER_RUBBLE_HASHES = {
+    [197465432]   = true, -- il_spawner_rubble
+    [-1968986100] = true, -- il_spawner_rubble_LOD1
+    [1002416749]  = true, -- il_spawner_rubble_LOD2
+    [-162945492]  = true, -- il_spawner_rubble_LOD3
+    [1739543051]  = true, -- il_spawner_rubble_LOD4
+    [-991960670]  = true, -- il_spawner_rubble_shadow
+    [-1453382541] = true, -- il_spawner_rubble_shadow_LOD1
+    [1753751527]  = true, -- il_spawner_rubble_shadow_LOD2
 }
 local DESTROYED_MESH_HASHES = {
-    cyborg_gunship_spawner   = { [1273607727] = true, [-202806836] = true },
-    cy_detector_tower        = { [-1501243529] = true, [1301022039] = true },
-    cyborg_spawner_factory   = { [1781640891] = true, [1913931745] = true },
+    -- cyborg_gunship_spawner_rubble (+ LOD1..LOD5 & rubble_shadow)
+    cyborg_gunship_spawner   = { [1317450050] = true, [-1195265751] = true, [1308264657] = true, [1930958619] = true, [-705296457] = true, [721038704] = true, [1273607727] = true, [-202806836] = true, [48937088] = true },
+    -- cy_detector_tower_rubble (+ LOD1..LOD4 & rubble_shadow + LOD1..LOD2)
+    cy_detector_tower        = { [-728091500] = true, [769311590] = true, [-2051215644] = true, [-1248042706] = true, [226397355] = true, [-1220944020] = true, [1301022039] = true, [-1501243529] = true },
+    -- cyborg_strategem_blocker_base rubble (live-verified destroyed jammer meshes)
+    cy_jammer_base           = { [829991945] = true, [1500769678] = true, [-1762313761] = true, [828283547] = true, [1186524104] = true, [1375922293] = true },
+    -- Bot fabricators (shared 5-LOD rubble)
+    cyborg_spawner_factory   = CYBORG_FACTORY_RUBBLE_HASHES,
+    cyborg_factory_static    = CYBORG_FACTORY_RUBBLE_HASHES,
+    cyborg_factory_standard  = CYBORG_FACTORY_RUBBLE_HASHES,
+    cyborg_factory_assault   = CYBORG_FACTORY_RUBBLE_HASHES,
+    cyborg_factory_base      = CYBORG_FACTORY_RUBBLE_HASHES,
+    cyborg_factory_phalanx   = CYBORG_FACTORY_RUBBLE_HASHES,
+    cyborg_factory_airborne  = CYBORG_FACTORY_RUBBLE_HASHES,
     -- g_colony_cyborg_spawner_rubble (+ LOD1..LOD4)
     colony_cyborg_spawner    = { [-446574182] = true, [-1098170473] = true, [527309817] = true, [947361252] = true, [-830492959] = true },
     -- g_bug_spawner_large_01_rubble (+ LOD1..LOD4)
     bug_spawner_large_01     = { [-561984569] = true, [1697425206] = true, [1727759838] = true, [311441596] = true, [-53442013] = true },
     -- g_colony_bug_spawner_01_rubble (+ LOD1..LOD4)
     colony_bug_spawner_01    = { [423574132] = true, [-263094089] = true, [1513646515] = true, [1113147900] = true, [-1415832920] = true },
-    -- g_il_encounter_ship_landed_rubble (+ LOD1..LOD4)
+    -- Illuminate spawners (il_spawner / il_spawner_01 / il_encounter_ship_landed)
+    il_spawner               = IL_SPAWNER_RUBBLE_HASHES,
+    il_spawner_01            = IL_SPAWNER_RUBBLE_HASHES,
     il_encounter_ship_landed = { [1598015127] = true, [-550106180] = true, [-1047088564] = true, [2032464804] = true, [676556460] = true },
-    -- Shared g_rubble (+ LOD1..LOD4)
+    -- Shared g_rubble (+ LOD1..LOD4 & g_rubble_shadow)
     bug_spawner_medium_01    = GENERIC_RUBBLE_HASHES,
     bug_spawner_small_01     = GENERIC_RUBBLE_HASHES,
     bug_spawner_shrieker     = GENERIC_RUBBLE_HASHES,
     bug_fog_generator        = GENERIC_RUBBLE_HASHES,
     bug_fog_generator_large  = GENERIC_RUBBLE_HASHES,
     cy_uranium_silo          = GENERIC_RUBBLE_HASHES,
+    cyborg_command_bunker    = GENERIC_RUBBLE_HASHES,
+    cy_orbital_cannon        = GENERIC_RUBBLE_HASHES,
+    -- g_research_station_rubble (+ LOD1..LOD4 & rubble_shadow)
+    research_station_destroy = { [-1145528713] = true, [-581818123] = true, [656717257] = true, [692143269] = true, [1521024880] = true, [737837219] = true, [-589023120] = true, [-1252907222] = true },
     -- Bio-processor rubble_01 (+ LOD1..LOD3 & shadow)
     cy_bio_processor         = { [452566699] = true, [-712360877] = true, [-937429166] = true, [-2044165995] = true, [-900352104] = true },
     -- Network tower dish debris (g_cy_network_tower_dish_debris, g_cy_network_tower_dish_debris1)
