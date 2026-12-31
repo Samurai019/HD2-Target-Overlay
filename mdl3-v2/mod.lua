@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.12 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.13 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.12'
+local VERSION = '2.15.13'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -100,6 +100,12 @@ local TARGETS = {
     {'generic_intel_bunker', 'blackbox', '9867d9ec6ac7e680'},
     {'carry_data', 'blackbox', 'f41432892465c5fd'},
     {'cy_carry_data', 'blackbox', '9e0e5e86a44c62a1'},
+    {'cyborg_carry_data', 'blackbox', '3e993c23a25e6b88'},
+    -- Destroy-class main/hostile objective structures (ammo stockpile, fuel silo, bio-processor, network tower dish)
+    {'cy_ammunition_stockpile_01', 'destroy', 'b8fe3a0fe1a58465'},
+    {'cy_uranium_silo', 'destroy', '415fb8f8013cc896'},
+    {'cy_bio_processor', 'destroy', 'd7abb6b791e48e16'},
+    {'cy_network_tower_dish', 'destroy', 'dbeec18f32bd0f0d'},
     -- Bug outposts & side objectives
     {'bug_spawner_hunter', 'outpost', 'bc2af8548c6d5e06'},
     {'bug_spawner_bile_titan', 'outpost', '3a2cef12ed32a088'},
@@ -167,6 +173,7 @@ local TARGETS = {
 local COLORS = {
     outpost   = {255, 55, 65, 240},
     stalker   = {255, 45, 95, 250},
+    destroy   = {255, 65, 65, 245},
     objective = {255, 255, 255, 240},
     credit    = {0, 230, 255, 255},
     medal     = {255, 195, 50, 245},
@@ -221,6 +228,10 @@ local OPTION_SPECS = {
         section = '02 标记开关',
         label = '标记任务物品',
         description = '黄色斜方块标记黑匣子、情报坐标、导弹发射密码、SSSD硬盘等任务物品。'},
+    {key = 'destroy_targets', id = 'astla.target_overlay.destroy_targets', type = 'toggle', default = true,
+        section = '02 标记开关',
+        label = '标记摧毁类目标',
+        description = '红色瞄准镜标记库存弹药、燃料储备、生物处理器、传输网络天线等摧毁类设施，炸毁后自动移除。'},
     {key = 'medals', id = 'astla.target_overlay.medals', type = 'toggle', default = false,
         section = '02 标记开关',
         label = '标记勋章',
@@ -755,29 +766,39 @@ local function subscribe_hub()
     if ok3 and s3 ~= nil then state.subs[#state.subs + 1] = s3 end
 end
 
--- Destroyed-state visible mesh IdString32 hashes (verified live from last_scan.log).
--- When any listed mesh hash becomes visible on a matching objective unit, the objective is destroyed.
-local DESTROYED_MESH_HASHES = {
-    cyborg_gunship_spawner = { [1273607727] = true, [-202806836] = true },
-    cy_detector_tower      = { [-1501243529] = true, [1301022039] = true },
-    cyborg_spawner_factory = { [1781640891] = true, [1913931745] = true },
+-- Exact destroyed-state (rubble/wreck) Mesh.name IdString32 hashes extracted directly from
+-- game .unit archives & live logs. Immune to mesh-index reordering across game patches, and
+-- enables instant SOS-join recognition of already-destroyed outposts & side objectives.
+local GENERIC_RUBBLE_HASHES = {
+    [1718780993] = true,  -- g_rubble
+    [-582206135] = true,  -- g_rubble_LOD1
+    [57605601]   = true,  -- g_rubble_LOD2
+    [582338729]  = true,  -- g_rubble_LOD3
+    [258540151]  = true,  -- g_rubble_LOD4
 }
-
--- Static destroyed-state Mesh.visibility bitmasks (up to 24 meshes), enabling instant recognition
--- of already-destroyed structures even on mid-mission SOS joins (credited to Objective Tracker).
-local DESTROYED_MESH_MASKS = {
-    bug_spawner_large_01     = { ['1110001111111100000'] = true },
-    bug_spawner_medium_01    = { ['1110001111111100000'] = true },
-    bug_spawner_small_01     = { ['1110001111111100000'] = true },
-    colony_bug_spawner_01    = { ['1110001111111100000'] = true },
-    colony_cyborg_spawner    = { ['11111100000111111111'] = true },
-    il_encounter_ship_landed = { ['1110001111100000'] = true },
-    bug_spawner_shrieker     = { ['1110001111100000'] = true },
-    bug_fog_generator        = { ['11100011111000000'] = true },
-    bug_fog_generator_large  = { ['11100011111000000'] = true },
-    cy_detector_tower        = { ['00011111111111111100000'] = true },
-    cyborg_gunship_spawner   = { ['11100000111111000000000'] = true },
-    il_stratagem_scrambler   = { ['000111100000'] = true },
+local DESTROYED_MESH_HASHES = {
+    cyborg_gunship_spawner   = { [1273607727] = true, [-202806836] = true },
+    cy_detector_tower        = { [-1501243529] = true, [1301022039] = true },
+    cyborg_spawner_factory   = { [1781640891] = true, [1913931745] = true },
+    -- g_colony_cyborg_spawner_rubble (+ LOD1..LOD4)
+    colony_cyborg_spawner    = { [-446574182] = true, [-1098170473] = true, [527309817] = true, [947361252] = true, [-830492959] = true },
+    -- g_bug_spawner_large_01_rubble (+ LOD1..LOD4)
+    bug_spawner_large_01     = { [-561984569] = true, [1697425206] = true, [1727759838] = true, [311441596] = true, [-53442013] = true },
+    -- g_colony_bug_spawner_01_rubble (+ LOD1..LOD4)
+    colony_bug_spawner_01    = { [423574132] = true, [-263094089] = true, [1513646515] = true, [1113147900] = true, [-1415832920] = true },
+    -- g_il_encounter_ship_landed_rubble (+ LOD1..LOD4)
+    il_encounter_ship_landed = { [1598015127] = true, [-550106180] = true, [-1047088564] = true, [2032464804] = true, [676556460] = true },
+    -- Shared g_rubble (+ LOD1..LOD4)
+    bug_spawner_medium_01    = GENERIC_RUBBLE_HASHES,
+    bug_spawner_small_01     = GENERIC_RUBBLE_HASHES,
+    bug_spawner_shrieker     = GENERIC_RUBBLE_HASHES,
+    bug_fog_generator        = GENERIC_RUBBLE_HASHES,
+    bug_fog_generator_large  = GENERIC_RUBBLE_HASHES,
+    cy_uranium_silo          = GENERIC_RUBBLE_HASHES,
+    -- Bio-processor rubble_01 (+ LOD1..LOD3 & shadow)
+    cy_bio_processor         = { [452566699] = true, [-712360877] = true, [-937429166] = true, [-2044165995] = true, [-900352104] = true },
+    -- Network tower dish debris (g_cy_network_tower_dish_debris, g_cy_network_tower_dish_debris1)
+    cy_network_tower_dish    = { [-1837081731] = true, [989167889] = true },
 }
 
 -- Static animation state-machine L0 completion/destruction thresholds (SOS-safe, credited to Objective Tracker).
@@ -816,9 +837,7 @@ local function inspect_unit_meshes(sr, u, label, x, y, hide_when_invisible)
     local ok_nm, nm = pcall(sr.Unit.num_meshes, u)
     if not ok_nm or type(nm) ~= 'number' or nm < 1 then return '', false end
     local dead_map = DESTROYED_MESH_HASHES[label]
-    local dead_masks = DESTROYED_MESH_MASKS[label]
     local vis = {}
-    local mask_bits = dead_masks and {} or nil
     local cur_set = {}
     local cur_cnt = 0
     local is_wreck = false
@@ -828,9 +847,6 @@ local function inspect_unit_meshes(sr, u, label, x, y, hide_when_invisible)
         local ok_v, v = false, nil
         if ok_m and m ~= nil then
             ok_v, v = pcall(sr.Mesh.visibility, m)
-        end
-        if mask_bits then
-            mask_bits[mi] = (ok_v and v == true) and '1' or (ok_v and v == false) and '0' or '?'
         end
         if ok_v and v then
             local mn_val = nil
@@ -848,9 +864,6 @@ local function inspect_unit_meshes(sr, u, label, x, y, hide_when_invisible)
                 cur_cnt = cur_cnt + 1
             end
         end
-    end
-    if mask_bits and dead_masks[table.concat(mask_bits)] then
-        is_wreck = true
     end
     if hide_when_invisible and cur_cnt == 0 then
         return '', true
@@ -1309,8 +1322,16 @@ end
 -- A bug_spawner_large_01 within 40m of BOTH a bug_web AND 20c0a84619a68f1d is promoted to 'stalker' star.
 local STALKER_WEB_HASHES = {'da1a74183f3a6288', 'f48022eda756f0a5', 'fa977209d5cdb6bb', 'e80b9c315b36b3d9'}
 local STALKER_CORE_HASH = '20c0a84619a68f1d'
--- Main-objective SSSD dropoff slot: colony_relay within 30m of dropoff_01 is a Main Objective, not a LIDAR side objective.
+-- Main-objective SSSD / Black Box dropoff slots:
+-- 1) colony_relay within 30m of dropoff_01 is a Main Objective, not a LIDAR side objective.
+-- 2) SSSD/blackbox within 1m of any dropoff slot has already been inserted and should be hidden.
 local MAIN_DROPOFF_HASH = 'e6d3a961347be4e3'
+local DROPOFF_SLOT_HASHES = {
+    'e6d3a961347be4e3', -- content/objectives/obj_common/dropoff/dropoff_01
+    '6ef13a2eaca2f67a', -- content/objectives/obj_cyborgs/cyborg_dropoff/cyborg_dropoff_01
+    '646f5aebdff603cb', -- content/objectives/obj_common/entities/il_collect_black_box/il_delivery_dropoff_blackbox
+    '317b2c0e4d10e293', -- content/objectives/obj_cyborgs/cyborg_hack_turrets/cy_obj_asset_hack_turrets_dropoff
+}
 
 local function collect_resource_xy(sr, world, hex_list)
     local pts = {}
@@ -1349,6 +1370,7 @@ local function kind_enabled(kind)
     if kind == 'objective' then return o.objectives ~= false end
     if kind == 'credit' then return o.credits ~= false end
     if kind == 'blackbox' then return o.black_boxes ~= false end
+    if kind == 'destroy' then return o.destroy_targets ~= false end
     if kind == 'medal' then return o.medals == true end
     if kind == 'ammo' then return o.ammo_boxes == true end
     if kind == 'stim' then return o.stim_boxes == true end
@@ -1359,6 +1381,8 @@ end
 local function scan_targets(sr, world)
     local raw_outposts = {}
     local raw_objectives = {}
+    local raw_destroy = {}
+    local raw_blackboxes = {}
     local raw_ammo, raw_stim, raw_grenade = {}, {}, {}
     local raw_hits = {}
     local markers = {}
@@ -1385,11 +1409,10 @@ local function scan_targets(sr, world)
                                         vis, is_done = inspect_unit_meshes(sr, u, label, x, y)
                                     end
                                 elseif kind == 'outpost' and (DESTROYED_MESH_HASHES[label] ~= nil
-                                    or DESTROYED_MESH_MASKS[label] ~= nil
                                     or DESTROYED_ANIM_MIN_L0[label] ~= nil
                                     or is_debug_enabled()) then
                                     vis, is_done = inspect_unit_meshes(sr, u, label, x, y, false)
-                                elseif kind == 'blackbox' or kind == 'ammo' or kind == 'stim' or kind == 'grenade' then
+                                elseif kind == 'blackbox' or kind == 'destroy' or kind == 'ammo' or kind == 'stim' or kind == 'grenade' then
                                     vis, is_done = inspect_unit_meshes(sr, u, label, x, y, true)
                                 end
                                 if not is_done then
@@ -1402,6 +1425,10 @@ local function scan_targets(sr, world)
                                             has_colony_relay = true
                                         end
                                         raw_objectives[#raw_objectives + 1] = {x = x, y = y, kind = 'objective', label = label}
+                                    elseif kind == 'destroy' then
+                                        raw_destroy[#raw_destroy + 1] = {x = x, y = y, kind = 'destroy', label = label}
+                                    elseif kind == 'blackbox' then
+                                        raw_blackboxes[#raw_blackboxes + 1] = {x = x, y = y, kind = 'blackbox', label = label}
                                     elseif kind == 'ammo' then
                                         raw_ammo[#raw_ammo + 1] = {x = x, y = y, kind = 'ammo', label = label}
                                     elseif kind == 'stim' then
@@ -1420,20 +1447,32 @@ local function scan_targets(sr, world)
         end
     end
 
-    -- Exclude main-objective upload relay stations (colony_relay co-located with dropoff_01 within 30m)
-    if has_colony_relay then
-        local dropoffs = collect_resource_xy(sr, world, {MAIN_DROPOFF_HASH})
-        if #dropoffs > 0 then
-            local kept_obj = {}
-            for _, p in ipairs(raw_objectives) do
-                if (p.label == 'colony_relay_lidar' or p.label == 'colony_relay_crank')
-                    and has_point_near(dropoffs, p.x, p.y, 900.0) then
-                    -- Main objective upload relay; skip side-objective white square
-                else
-                    kept_obj[#kept_obj + 1] = p
-                end
+    -- Collect drop-off slots once if needed for either colony_relay exclusion or inserted SSSD filtering
+    local dropoffs = nil
+    if has_colony_relay or #raw_blackboxes > 0 then
+        dropoffs = collect_resource_xy(sr, world, DROPOFF_SLOT_HASHES)
+    end
+
+    -- Exclude main-objective upload relay stations (colony_relay co-located with a dropoff slot within 30m)
+    if has_colony_relay and dropoffs and #dropoffs > 0 then
+        local kept_obj = {}
+        for _, p in ipairs(raw_objectives) do
+            if (p.label == 'colony_relay_lidar' or p.label == 'colony_relay_crank')
+                and has_point_near(dropoffs, p.x, p.y, 900.0) then
+                -- Main objective upload relay; skip side-objective white square
+            else
+                kept_obj[#kept_obj + 1] = p
             end
-            raw_objectives = kept_obj
+        end
+        raw_objectives = kept_obj
+    end
+
+    -- Hide inserted SSSD / Black Box mission items co-located with a dropoff slot (within 1m)
+    if #raw_blackboxes > 0 then
+        for _, p in ipairs(raw_blackboxes) do
+            if not (dropoffs and #dropoffs > 0 and has_point_near(dropoffs, p.x, p.y, 1.0)) then
+                markers[#markers + 1] = {x = p.x, y = p.y, kind = 'blackbox'}
+            end
         end
     end
 
@@ -1464,6 +1503,9 @@ local function scan_targets(sr, world)
         markers[#markers + 1] = cl
     end
     for _, cl in ipairs(cluster_points(raw_objectives, 30.0)) do
+        markers[#markers + 1] = cl
+    end
+    for _, cl in ipairs(cluster_points(raw_destroy, 8.0)) do
         markers[#markers + 1] = cl
     end
     for _, cl in ipairs(cluster_points(raw_ammo, 5.0)) do
@@ -2715,6 +2757,18 @@ local function draw_marker(c, px, py, kind)
     elseif kind == 'blackbox' then
         draw_polygon(c, px, py, 10, 4, 0, 4, out)
         draw_polygon(c, px, py, 10, 4, 0, 2.2, col)
+    elseif kind == 'destroy' then
+        -- Red scope crosshair: circle + 4 outer reticle ticks (open center for map clarity)
+        c:circle(px, py, 8.2, out, {segments = 20, ring = 3.6})
+        c:line(px - 11.5, py, px - 4.2, py, 3.4, out)
+        c:line(px + 4.2, py, px + 11.5, py, 3.4, out)
+        c:line(px, py - 11.5, px, py - 4.2, 3.4, out)
+        c:line(px, py + 4.2, px, py + 11.5, 3.4, out)
+        c:circle(px, py, 8.2, col, {segments = 20, ring = 1.9})
+        c:line(px - 11.0, py, px - 4.5, py, 1.8, col)
+        c:line(px + 4.5, py, px + 11.0, py, 1.8, col)
+        c:line(px, py - 11.0, px, py - 4.5, 1.8, col)
+        c:line(px, py + 4.5, px, py + 11.0, 1.8, col)
     elseif kind == 'ammo' then
         -- Three parallel vertical bullets (|||) matching the native ammo crate emblem
         for _, ox in ipairs({-3.6, 0.0, 3.6}) do

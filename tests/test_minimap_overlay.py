@@ -247,6 +247,7 @@ class MinimapOverlayTests(unittest.TestCase):
             self.assertTrue(bool(kind_enabled(b'objective')))
             self.assertTrue(bool(kind_enabled(b'credit')))
             self.assertTrue(bool(kind_enabled(b'blackbox')))
+            self.assertTrue(bool(kind_enabled(b'destroy')))
             self.assertFalse(bool(kind_enabled(b'medal')))
             self.assertFalse(bool(kind_enabled(b'ammo')))
             self.assertFalse(bool(kind_enabled(b'stim')))
@@ -513,37 +514,46 @@ class MinimapOverlayTests(unittest.TestCase):
         st = self.mod[b'_state']
         st[b'mission_time'] = 0.5  # fresh SOS join (before 3s dynamic baseline)
 
-        def make_sr(mask_str, l0=0):
-            return self.lua.eval('''(function(mask, l0)
+        def make_sr(mesh_hashes, l0=0):
+            tbl = self.lua.table_from(mesh_hashes)
+            return self.lua.eval('''(function(hashes, l0)
                 return {
                     Unit = {
                         has_animation_state_machine = function() return true end,
                         animation_get_state = function() return l0 end,
-                        num_meshes = function() return #mask end,
+                        num_meshes = function() return #hashes end,
                         mesh = function(_, i) return i end,
                     },
                     Mesh = {
-                        visibility = function(i) return mask:sub(i, i) == '1' end,
-                        name = function(i) return i end,
+                        visibility = function() return true end,
+                        name = function(i) return hashes[i] end,
                     },
                 }
-            end)''')(mask_str.encode('utf-8'), l0)
+            end)''')(tbl, l0)
 
-        # 1. Colony large fabricator dead bitmask -> instant SOS recognition
-        _, dead1 = inspect(make_sr('11111100000111111111'), 1, b'colony_cyborg_spawner', 10.0, 20.0, False)
-        _, live1 = inspect(make_sr('11111111111000000000'), 2, b'colony_cyborg_spawner', 10.0, 20.0, False)
+        # 1. Colony large fabricator exact rubble Mesh.name hash -> instant SOS recognition
+        _, dead1 = inspect(make_sr([-446574182]), 1, b'colony_cyborg_spawner', 10.0, 20.0, False)
+        _, live1 = inspect(make_sr([1221816315]), 2, b'colony_cyborg_spawner', 10.0, 20.0, False)
         self.assertTrue(bool(dead1))
         self.assertFalse(bool(live1))
 
         # 2. Standard bot fabricator animation L0 >= 3 -> instant SOS recognition
-        _, dead2 = inspect(make_sr('1111', 3), 3, b'cyborg_spawner_factory', 10.0, 20.0, False)
-        _, live2 = inspect(make_sr('1111', 1), 4, b'cyborg_spawner_factory', 10.0, 20.0, False)
+        _, dead2 = inspect(make_sr([1111], 3), 3, b'cyborg_spawner_factory', 10.0, 20.0, False)
+        _, live2 = inspect(make_sr([1111], 1), 4, b'cyborg_spawner_factory', 10.0, 20.0, False)
         self.assertTrue(bool(dead2))
         self.assertFalse(bool(live2))
 
-        # 3. Illuminate warp ship dead bitmask
-        _, dead3 = inspect(make_sr('1110001111100000'), 5, b'il_encounter_ship_landed', 10.0, 20.0, False)
+        # 3. Illuminate warp ship & bug nest exact rubble Mesh.name hashes
+        _, dead3 = inspect(make_sr([1598015127]), 5, b'il_encounter_ship_landed', 10.0, 20.0, False)
+        _, dead4 = inspect(make_sr([1718780993]), 6, b'bug_spawner_medium_01', 10.0, 20.0, False)
+        _, dead5 = inspect(make_sr([-561984569]), 7, b'bug_spawner_large_01', 10.0, 20.0, False)
+        _, dead6 = inspect(make_sr([1718780993]), 8, b'cy_uranium_silo', 10.0, 20.0, True)
+        _, dead7 = inspect(make_sr([452566699]), 9, b'cy_bio_processor', 10.0, 20.0, True)
         self.assertTrue(bool(dead3))
+        self.assertTrue(bool(dead4))
+        self.assertTrue(bool(dead5))
+        self.assertTrue(bool(dead6))
+        self.assertTrue(bool(dead7))
 
     def test_mod_manager_zip_package_format(self):
         import json, re, struct, zipfile
