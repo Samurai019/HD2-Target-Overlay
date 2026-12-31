@@ -465,6 +465,46 @@ class MinimapOverlayTests(unittest.TestCase):
         self.assertEqual(b2[1][b'input'], b'MouseButton4')
         self.assertEqual(b2[1][b'trigger'], b'Tap')
 
+    def test_hud_geometry_and_game_settings_parsing(self):
+        parse_hud = self.mod[b'_parse_game_hud_settings']
+        geom = self.mod[b'_compute_minimap_geometry']
+        st = self.mod[b'_state']
+
+        cfg = b'hud_curve = 0.5\nhud_scale = 0.85\nhud_offset = 1\nhud_map_position = 1\n'
+        parsed = parse_hud(cfg)
+        self.assertEqual(int(parsed[b'hud_curve']), 50)
+        self.assertEqual(int(parsed[b'hud_scale']), 85)
+        self.assertEqual(int(parsed[b'hud_offset']), 100)
+        self.assertTrue(bool(parsed[b'hud_map_center']))
+
+        # 1. Default 16:9 bottom-right (hud_scale=100, hud_offset=0, center=false)
+        st[b'options'][b'hud_map_center'] = False
+        st[b'options'][b'hud_scale'] = 100
+        st[b'options'][b'hud_offset'] = 0
+        cx, cy, r = geom(1920.0, 1080.0)
+        self.assertAlmostEqual(float(cx), 1672.0, places=3)
+        self.assertAlmostEqual(float(cy), 816.0, places=3)
+        self.assertAlmostEqual(float(r), 224.0, places=3)
+
+        # 2. Ultrawide 21:9 (sw=2520) with hud_offset=100 pulls right edge inward by 300px
+        st[b'options'][b'hud_offset'] = 100
+        cx_uw, cy_uw, r_uw = geom(2520.0, 1080.0)
+        self.assertAlmostEqual(float(cx_uw), 2520.0 - 300.0 - 248.0, places=3)
+        self.assertAlmostEqual(float(cy_uw), 816.0, places=3)
+        self.assertAlmostEqual(float(r_uw), 224.0, places=3)
+
+        # 3. Centered large map mode (hud_map_position == 1): (sw/2, sh/2), radius 324px
+        st[b'options'][b'hud_map_center'] = True
+        cx_c, cy_c, r_c = geom(2520.0, 1080.0)
+        self.assertAlmostEqual(float(cx_c), 1260.0, places=3)
+        self.assertAlmostEqual(float(cy_c), 540.0, places=3)
+        self.assertAlmostEqual(float(r_c), 324.0, places=3)
+
+        # Restore defaults
+        st[b'options'][b'hud_map_center'] = False
+        st[b'options'][b'hud_scale'] = 100
+        st[b'options'][b'hud_offset'] = 0
+
     def test_mod_manager_zip_package_format(self):
         import json, re, struct, zipfile
         mod_src = (ROOT / 'mdl3-v2' / 'mod.lua').read_bytes()

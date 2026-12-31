@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.8 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.9 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.8'
+local VERSION = '2.15.9'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -43,10 +43,13 @@ local OUTPOST_CLUSTER_RADIUS = 3.0 -- per-spawner exact mode (dedup overlapping 
 local NODE_INTERACT = 'e4a4586d'
 local NODE_BLACKBOX = '3c9e8cfd'
 
--- Exact 1080p MDL3.gui reference geometry (verified against native minimap presenter)
+-- Exact 1080p MDL3.gui reference geometry (verified against native minimap presenter 0x18a7ea4..0x18a7fe6)
 local MAP_OFFSET_RIGHT = 248.0
 local MAP_CY = 816.0
-local MAP_RADIUS = 224.0
+local MAP_RADIUS = 224.0        -- native 448.0 * 0.5 when hud_map_position == 0 (bottom-right)
+local MAP_RADIUS_CENTER = 324.0 -- native 648.0 * 0.5 when hud_map_position == 1 (centered large)
+local MAP_HUD_DX_PER_SCALE = 25.5   -- 34.0 / 1440 * 1080
+local MAP_HUD_DY_PER_SCALE = 47.25  -- 63.0 / 1440 * 1080
 local MAP_WORLD_HALF = 399.36
 local MAP_360_HALF = 359.64
 local MAP_CITY_HALF = 350.00
@@ -184,8 +187,16 @@ local OPTION_SPECS = {
         description = '必填：对应游戏内鼠标平滑开关（开=3帧指数平滑，关=原始输入）。'},
     {key = 'hud_curve', id = 'astla.target_overlay.hud_curve', type = 'slider', min = 0, max = 100, step = 5, default = 0,
         section = 'Target Overlay',
-        label = '[必填] HUD 弧度（%）',
-        description = '必填：对应游戏HUD弧度（关闭填0，半弧填50，全弧填100）。'},
+        label = 'HUD 弧度（%，启动自动读取）',
+        description = '对应游戏HUD弧度（0~100%）。打开游戏时自动读取游戏设置，也可手动微调。'},
+    {key = 'hud_scale', id = 'astla.target_overlay.hud_scale', type = 'slider', min = 75, max = 125, step = 1, default = 100,
+        section = 'Target Overlay',
+        label = 'HUD 缩放（%，启动自动读取）',
+        description = '对应游戏HUD缩放（75~125%，默认100）。打开游戏时自动读取游戏设置。'},
+    {key = 'hud_offset', id = 'astla.target_overlay.hud_offset', type = 'slider', min = 0, max = 100, step = 5, default = 0,
+        section = 'Target Overlay',
+        label = 'HUD 边距偏移（%，超宽屏自动读取）',
+        description = '对应超宽屏HUD左右收拢偏移（0~100%，16:9屏幕无效）。打开游戏时自动读取游戏设置。'},
     -- 02 地图标记显示
     {key = 'outposts', id = 'astla.target_overlay.outposts', type = 'toggle', default = true,
         section = '02 地图标记显示', gap = true,
@@ -223,7 +234,7 @@ local OPTION_SPECS = {
 }
 
 local function default_options()
-    local opts = {}
+    local opts = { hud_map_center = false }
     for _, s in ipairs(OPTION_SPECS) do opts[s.key] = s.default end
     return opts
 end
@@ -303,6 +314,7 @@ local state = {
     key_tab = nil,
     map_binds = nil,
     map_bind_label = 'TAB',
+    game_hud_synced = false,
     veh_map_open = false,
 }
 
@@ -948,6 +960,12 @@ local function menu_step(menu)
         if not valid_option_value(spec, value) then return end
         if state.options[spec.key] ~= value then
             state.options[spec.key] = value
+            if spec.key == 'hud_map_center' and state.zoom_tier == 1 and state.world_half and state.world_half > 0 then
+                local mr = value and MAP_RADIUS_CENTER or MAP_RADIUS
+                state.scale = mr / state.world_half
+                state.zoom_to = state.scale
+                state.zoom_t = 1.0
+            end
             state.accum = SCAN_INTERVAL
             state.dirty = true
             if persist then
@@ -1281,7 +1299,8 @@ local function scan_targets(sr, world)
         if need_half > state.world_half then
             state.world_half = need_half
             if state.zoom_tier == 1 then
-                state.scale = MAP_RADIUS / state.world_half
+                local mr = (state.options and state.options.hud_map_center) and MAP_RADIUS_CENTER or MAP_RADIUS
+                state.scale = mr / state.world_half
                 state.zoom_to = state.scale
                 state.zoom_t = 1.0
             end
@@ -1577,7 +1596,8 @@ local function detect_map_size_from_world(sr, world)
         state.last_edge = math.floor((edge or 0) + 0.5)
         if type(half) == 'number' and half > 100 then
             state.world_half = half
-            local min_sc = MAP_RADIUS / state.world_half
+            local mr = (state.options and state.options.hud_map_center) and MAP_RADIUS_CENTER or MAP_RADIUS
+            local min_sc = mr / state.world_half
             -- Match native 0x18ab68c (maxss scale, min_sc): on 127m Eradicate maps min_sc=1.764 > 1.50 (T2)!
             if state.zoom_tier == 1 or (state.scale or 0) < min_sc then
                 state.scale = (state.zoom_tier == 1) and min_sc or math.max(min_sc, state.scale or min_sc)
@@ -1727,8 +1747,109 @@ local function detect_map_size_from_world(sr, world)
     end
 end
 
+local function current_map_radius()
+    if state.options and state.options.hud_map_center then
+        return MAP_RADIUS_CENTER
+    end
+    return MAP_RADIUS
+end
+
+local function current_cursor_disc_radius()
+    return current_map_radius() - 24.0
+end
+
+local function compute_minimap_geometry(sw, sh)
+    sw = (type(sw) == 'number' and sw > 0) and sw or 1920.0
+    sh = (type(sh) == 'number' and sh > 0) and sh or 1080.0
+    local r = current_map_radius()
+    if state.options and state.options.hud_map_center then
+        -- Native 0x18a7f72: anchor (0.5, 0.5), offset (0, 0), diameter 648px (radius 324px @ 1080p)
+        return sw * 0.5, sh * 0.5, r
+    end
+    -- Native 0x12f5e7b: hud_offset pulls ultrawide HUD sides inward toward centered 16:9 (1920px)
+    local hud_off = clamp(((state.options and tonumber(state.options.hud_offset)) or 0) / 100.0, 0.0, 1.0)
+    local extra_w = math.max(0.0, sw - sh * (16.0 / 9.0))
+    local inset_x = hud_off * extra_w * 0.5
+    -- Native 0x1030f2d: hud_scale in [0.75, 1.25] (default 1.0) shifts bottom-right anchor slightly
+    local hs = clamp(((state.options and tonumber(state.options.hud_scale)) or 100) / 100.0, 0.75, 1.25)
+    local ds = hs - 1.0
+    local cx = sw - inset_x - (MAP_OFFSET_RIGHT + ds * MAP_HUD_DX_PER_SCALE)
+    local cy = MAP_CY - ds * MAP_HUD_DY_PER_SCALE
+    return cx, cy, r
+end
+
+local function parse_game_hud_settings(text)
+    if type(text) ~= 'string' or text == '' then return nil end
+    local found = {}
+    local any = false
+    for k, v in text:gmatch('([%w_]+)%s*=%s*([%-%d%.]+)') do
+        local num = tonumber(v)
+        if num ~= nil and num == num then
+            if k == 'hud_curve' then
+                found.hud_curve = math.floor(clamp(num, 0.0, 1.0) * 20.0 + 0.5) * 5
+                any = true
+            elseif k == 'hud_scale' then
+                found.hud_scale = math.floor(clamp(num, 0.75, 1.25) * 100.0 + 0.5)
+                any = true
+            elseif k == 'hud_offset' then
+                found.hud_offset = math.floor(clamp(num, 0.0, 1.0) * 20.0 + 0.5) * 5
+                any = true
+            elseif k == 'hud_map_position' then
+                found.hud_map_center = (math.floor(num + 0.5) == 1)
+                any = true
+            end
+        end
+    end
+    return any and found or nil
+end
+
+local function sync_game_hud_settings_once(sr)
+    if state.game_hud_synced then return end
+    if type(os) ~= 'table' or type(os.getenv) ~= 'function' then
+        state.game_hud_synced = true
+        return
+    end
+    local ok_e, appdata = pcall(os.getenv, 'APPDATA')
+    if not ok_e or type(appdata) ~= 'string' or appdata == '' then
+        state.game_hud_synced = true
+        return
+    end
+    local peer = nil
+    if type(sr) == 'table' and type(sr.Network) == 'table' and type(sr.Network.peer_id) == 'function' then
+        local ok_p, p = pcall(sr.Network.peer_id)
+        if ok_p and p ~= nil and tostring(p) ~= '' then peer = tostring(p) end
+    end
+    if not peer then return end
+    state.game_hud_synced = true
+    local base = appdata:gsub('\\', '/'):gsub('/+$', '')
+    local path = base .. '/Arrowhead/Helldivers2/saves/' .. peer .. '_user_settings.config'
+    local parsed = parse_game_hud_settings(read_raw_file(path))
+    if not parsed then return end
+    local menu = state.options_menu
+    for k, val in pairs(parsed) do
+        state.options[k] = val
+        if state.disk_options then state.disk_options[k] = val end
+        local spec = option_spec_by_key(k)
+        if spec and menu and type(menu.set) == 'function' then
+            local link = state.option_links and state.option_links[spec.id]
+            if type(link) == 'table' then
+                link.syncing = true
+                pcall(menu.set, spec.id, val)
+                link.syncing = false
+                link.observed = val
+                link.pending_sync = false
+            end
+        end
+    end
+    if state.zoom_tier == 1 and state.world_half and state.world_half > 0 then
+        state.scale = current_map_radius() / state.world_half
+        state.zoom_to = state.scale
+    end
+    state.dirty = true
+end
+
 local function target_scale_for_tier(tier)
-    local min_sc = MAP_RADIUS / state.world_half
+    local min_sc = current_map_radius() / state.world_half
     if tier == 1 then
         return min_sc
     end
@@ -1745,13 +1866,13 @@ local function start_zoom_to(tier)
 end
 
 -- Rounded-square cursor clamp (verified across T1/T2):
--- Cursor stays inside a disc of radius 200.0/scale centered on the clamped map center [-max_c, +max_c]^2.
+-- Cursor stays inside a disc of radius (map_r - 24)/scale centered on the clamped map center [-max_c, +max_c]^2.
 local function clamp_cursor_world(nx, ny, sc, world_half)
     local wh = world_half or state.world_half
-    local max_c = math.max(0, wh - MAP_RADIUS / sc)
+    local max_c = math.max(0, wh - current_map_radius() / sc)
     local ccx = clamp(nx, -max_c, max_c)
     local ccy = clamp(ny, -max_c, max_c)
-    local r_disc = CURSOR_DISC_RADIUS / sc
+    local r_disc = current_cursor_disc_radius() / sc
     local ox, oy = nx - ccx, ny - ccy
     local orad = math.sqrt(ox * ox + oy * oy)
     if orad > r_disc and orad > 0.001 then
@@ -1762,10 +1883,10 @@ local function clamp_cursor_world(nx, ny, sc, world_half)
 end
 
 -- Independent X/Y square viewport clamp:
--- max_c = max(0, world_half - MAP_RADIUS / scale)
+-- max_c = max(0, world_half - map_r / scale)
 local function compute_map_center(px_world, py_world)
     local sc = state.scale
-    local view_half = MAP_RADIUS / sc
+    local view_half = current_map_radius() / sc
     local max_c = math.max(0, state.world_half - view_half)
     if max_c <= 0.001 then
         return 0, 0, sc
@@ -2440,9 +2561,7 @@ local function draw_overlay(px_world, py_world)
             if type(scr.h) == 'number' and scr.h > 0 then sh = scr.h end
         end
     end
-    local cx = sw - MAP_OFFSET_RIGHT
-    local cy = MAP_CY
-    local r = MAP_RADIUS
+    local cx, cy, r = compute_minimap_geometry(sw, sh)
     local r2 = (r - 8) * (r - 8)
     local cx_w, cy_w, sc = compute_map_center(px_world, py_world)
     local curve_pct = (state.options and tonumber(state.options.hud_curve)) or 0
@@ -2529,6 +2648,8 @@ local mod = {
     _effective_pan_gain = effective_pan_gain,
     _update_mouse_ema = update_mouse_ema,
     _parse_map_keybinds = parse_map_keybinds,
+    _parse_game_hud_settings = parse_game_hud_settings,
+    _compute_minimap_geometry = compute_minimap_geometry,
     _state = state,
 }
 
@@ -2578,6 +2699,9 @@ function mod.on_update(ctx, dt)
     end
     local sr = rawget(_G, 'stingray') or rawget(_G, 's3d')
     if type(sr) ~= 'table' or type(sr.Application) ~= 'table' or type(sr.World) ~= 'table' then return end
+    if not state.game_hud_synced then
+        pcall(sync_game_hud_settings_once, sr)
+    end
     local ok_w, world = pcall(sr.Application.main_world)
     if not ok_w or world == nil then return end
     local ok_n, n = pcall(sr.World.num_units, world)
