@@ -485,24 +485,43 @@ class MinimapOverlayTests(unittest.TestCase):
         st[b'options'][b'hud_map_center'] = False
         st[b'options'][b'hud_scale'] = 100
         st[b'options'][b'hud_offset'] = 0
-        cx, cy, r = geom(1920.0, 1080.0)
+        cx, cy, r, k = geom(1920.0, 1080.0)
         self.assertAlmostEqual(float(cx), 1672.0, places=3)
         self.assertAlmostEqual(float(cy), 816.0, places=3)
         self.assertAlmostEqual(float(r), 224.0, places=3)
+        self.assertAlmostEqual(float(k), 1.0, places=4)
 
         # 2. Ultrawide 21:9 (sw=2520) with hud_offset=100 pulls right edge inward by 300px
         st[b'options'][b'hud_offset'] = 100
-        cx_uw, cy_uw, r_uw = geom(2520.0, 1080.0)
+        cx_uw, cy_uw, r_uw, k_uw = geom(2520.0, 1080.0)
         self.assertAlmostEqual(float(cx_uw), 2520.0 - 300.0 - 248.0, places=3)
         self.assertAlmostEqual(float(cy_uw), 816.0, places=3)
         self.assertAlmostEqual(float(r_uw), 224.0, places=3)
+        self.assertAlmostEqual(float(k_uw), 1.0, places=4)
 
         # 3. Centered large map mode (hud_map_position == 1): (sw/2, sh/2), radius 324px
         st[b'options'][b'hud_map_center'] = True
-        cx_c, cy_c, r_c = geom(2520.0, 1080.0)
+        cx_c, cy_c, r_c, k_c = geom(2520.0, 1080.0)
         self.assertAlmostEqual(float(cx_c), 1260.0, places=3)
         self.assertAlmostEqual(float(cy_c), 540.0, places=3)
         self.assertAlmostEqual(float(r_c), 324.0, places=3)
+        self.assertAlmostEqual(float(k_c), 1.0, places=4)
+
+        # 4. Narrow aspect 16:10 (2560x1600 / 1680x1050 -> sw=1728, sh=1080): k = 0.90
+        st[b'options'][b'hud_map_center'] = False
+        st[b'options'][b'hud_offset'] = 0
+        cx_1610, cy_1610, r_1610, k_1610 = geom(1728.0, 1080.0)
+        self.assertAlmostEqual(float(k_1610), 0.9, places=4)
+        self.assertAlmostEqual(float(cx_1610), 1728.0 - 248.0 * 0.9, places=3)
+        self.assertAlmostEqual(float(cy_1610), 1080.0 - 264.0 * 0.9, places=3)
+        self.assertAlmostEqual(float(r_1610), 224.0 * 0.9, places=3)
+
+        # 5. Narrow aspect 4:3 (sw=1440, sh=1080): k = 0.75
+        cx_43, cy_43, r_43, k_43 = geom(1440.0, 1080.0)
+        self.assertAlmostEqual(float(k_43), 0.75, places=4)
+        self.assertAlmostEqual(float(cx_43), 1440.0 - 248.0 * 0.75, places=3)
+        self.assertAlmostEqual(float(cy_43), 1080.0 - 264.0 * 0.75, places=3)
+        self.assertAlmostEqual(float(r_43), 224.0 * 0.75, places=3)
 
         # Restore defaults
         st[b'options'][b'hud_map_center'] = False

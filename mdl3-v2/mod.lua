@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.14 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.15 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.14'
+local VERSION = '2.15.15'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -2034,21 +2034,25 @@ end
 local function compute_minimap_geometry(sw, sh)
     sw = (type(sw) == 'number' and sw > 0) and sw or 1920.0
     sh = (type(sh) == 'number' and sh > 0) and sh or 1080.0
-    local r = current_map_radius()
+    -- Native HUD scales by min(W/1920, H/1080) while MDL3.gui reference units scale by H/1080.
+    -- On narrow aspects (< 16:9, e.g. 16:10 2560x1600 / 1680x1050), native HUD shrinks by k = sw / (sh * 16/9).
+    local ref_w = sh * (16.0 / 9.0)
+    local k = (sw < ref_w) and (sw / ref_w) or 1.0
+    local r = current_map_radius() * k
     if state.options and state.options.hud_map_center then
         -- Native 0x18a7f72: anchor (0.5, 0.5), offset (0, 0), diameter 648px (radius 324px @ 1080p)
-        return sw * 0.5, sh * 0.5, r
+        return sw * 0.5, sh * 0.5, r, k
     end
     -- Native 0x12f5e7b: hud_offset pulls ultrawide HUD sides inward toward centered 16:9 (1920px)
     local hud_off = clamp(((state.options and tonumber(state.options.hud_offset)) or 0) / 100.0, 0.0, 1.0)
-    local extra_w = math.max(0.0, sw - sh * (16.0 / 9.0))
+    local extra_w = math.max(0.0, sw - ref_w)
     local inset_x = hud_off * extra_w * 0.5
     -- Native 0x1030f2d: hud_scale in [0.75, 1.25] (default 1.0) shifts bottom-right anchor slightly
     local hs = clamp(((state.options and tonumber(state.options.hud_scale)) or 100) / 100.0, 0.75, 1.25)
     local ds = hs - 1.0
-    local cx = sw - inset_x - (MAP_OFFSET_RIGHT + ds * MAP_HUD_DX_PER_SCALE)
-    local cy = MAP_CY - ds * MAP_HUD_DY_PER_SCALE
-    return cx, cy, r
+    local cx = sw - inset_x - (MAP_OFFSET_RIGHT + ds * MAP_HUD_DX_PER_SCALE) * k
+    local cy = sh - ((1080.0 - MAP_CY) + ds * MAP_HUD_DY_PER_SCALE) * k
+    return cx, cy, r, k
 end
 
 local function parse_game_hud_settings(text)
@@ -2877,16 +2881,18 @@ local function draw_overlay(px_world, py_world)
             if type(scr.h) == 'number' and scr.h > 0 then sh = scr.h end
         end
     end
-    local cx, cy, r = compute_minimap_geometry(sw, sh)
-    local r2 = (r - 8) * (r - 8)
+    local cx, cy, r, k = compute_minimap_geometry(sw, sh)
+    k = k or 1.0
+    local r2 = (r - 8 * k) * (r - 8 * k)
     local cx_w, cy_w, sc = compute_map_center(px_world, py_world)
+    local sc_draw = sc * k
     local curve_pct = (state.options and tonumber(state.options.hud_curve)) or 0
 
     pcall(function()
         c:begin()
         for _, m in ipairs(state.markers) do
-            local sx = cx + (m.x - cx_w) * sc
-            local sy = cy - (m.y - cy_w) * sc
+            local sx = cx + (m.x - cx_w) * sc_draw
+            local sy = cy - (m.y - cy_w) * sc_draw
             local dx, dy = sx - cx, sy - cy
             if dx * dx + dy * dy <= r2 then
                 local wx, wy = hud_warp(sx, sy, sw, sh, curve_pct)
@@ -2895,8 +2901,8 @@ local function draw_overlay(px_world, py_world)
         end
         if is_debug_enabled() then
             if px_world ~= nil and py_world ~= nil then
-                local sx = cx + (px_world - cx_w) * sc
-                local sy = cy - (py_world - cy_w) * sc
+                local sx = cx + (px_world - cx_w) * sc_draw
+                local sy = cy - (py_world - cy_w) * sc_draw
                 local dx, dy = sx - cx, sy - cy
                 if dx * dx + dy * dy <= r2 then
                     local wx, wy = hud_warp(sx, sy, sw, sh, curve_pct)
@@ -2904,8 +2910,8 @@ local function draw_overlay(px_world, py_world)
                 end
             end
             if state.pan_active then
-                local csx = cx + (state.cursor_x - cx_w) * sc
-                local csy = cy - (state.cursor_y - cy_w) * sc
+                local csx = cx + (state.cursor_x - cx_w) * sc_draw
+                local csy = cy - (state.cursor_y - cy_w) * sc_draw
                 local cdx, cdy = csx - cx, csy - cy
                 if cdx * cdx + cdy * cdy <= r2 then
                     local wx, wy = hud_warp(csx, csy, sw, sh, curve_pct)
