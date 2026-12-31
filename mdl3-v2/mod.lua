@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.9 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.10 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.9'
+local VERSION = '2.15.10'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -633,6 +633,31 @@ local DESTROYED_MESH_HASHES = {
     cyborg_spawner_factory = { [1781640891] = true, [1913931745] = true },
 }
 
+-- Static destroyed-state Mesh.visibility bitmasks (up to 24 meshes), enabling instant recognition
+-- of already-destroyed structures even on mid-mission SOS joins (credited to Objective Tracker).
+local DESTROYED_MESH_MASKS = {
+    bug_spawner_large_01     = { ['1110001111111100000'] = true },
+    bug_spawner_medium_01    = { ['1110001111111100000'] = true },
+    bug_spawner_small_01     = { ['1110001111111100000'] = true },
+    colony_bug_spawner_01    = { ['1110001111111100000'] = true },
+    colony_cyborg_spawner    = { ['11111100000111111111'] = true },
+    il_encounter_ship_landed = { ['1110001111100000'] = true },
+    bug_spawner_shrieker     = { ['1110001111100000'] = true },
+    bug_fog_generator        = { ['11100011111000000'] = true },
+    bug_fog_generator_large  = { ['11100011111000000'] = true },
+    cy_detector_tower        = { ['00011111111111111100000'] = true },
+    cyborg_gunship_spawner   = { ['11100000111111000000000'] = true },
+    il_stratagem_scrambler   = { ['000111100000'] = true },
+}
+
+-- Static animation state-machine L0 completion/destruction thresholds (SOS-safe, credited to Objective Tracker).
+local DESTROYED_ANIM_MIN_L0 = {
+    cyborg_spawner_factory = 3,
+    cy_jammer_base         = 2,
+    colony_relay_crank     = 4,
+    sam_site               = 4,
+}
+
 local function mesh_set_changed_heavily(base_set, cur_set)
     local base_cnt, kept = 0, 0
     for k, _ in pairs(base_set) do
@@ -645,37 +670,57 @@ local function mesh_set_changed_heavily(base_set, cur_set)
 end
 
 local function inspect_unit_meshes(sr, u, label, x, y, hide_when_invisible)
+    local anim_min = DESTROYED_ANIM_MIN_L0[label]
+    if anim_min ~= nil and type(sr.Unit.has_animation_state_machine) == 'function'
+        and type(sr.Unit.animation_get_state) == 'function' then
+        local ok_sm, has_sm = pcall(sr.Unit.has_animation_state_machine, u)
+        if ok_sm and has_sm == true then
+            local ok_st, l0 = pcall(sr.Unit.animation_get_state, u)
+            if ok_st and type(l0) == 'number' and l0 >= anim_min then
+                return '', true
+            end
+        end
+    end
     if type(sr.Unit.num_meshes) ~= 'function' or type(sr.Unit.mesh) ~= 'function' then return '', false end
     if type(sr.Mesh) ~= 'table' or type(sr.Mesh.visibility) ~= 'function' then return '', false end
     local ok_nm, nm = pcall(sr.Unit.num_meshes, u)
     if not ok_nm or type(nm) ~= 'number' or nm < 1 then return '', false end
     local dead_map = DESTROYED_MESH_HASHES[label]
+    local dead_masks = DESTROYED_MESH_MASKS[label]
     local vis = {}
+    local mask_bits = dead_masks and {} or nil
     local cur_set = {}
     local cur_cnt = 0
     local is_wreck = false
-    local lim = math.min(nm, 16)
+    local lim = math.min(nm, 24)
     for mi = 1, lim do
         local ok_m, m = pcall(sr.Unit.mesh, u, mi)
+        local ok_v, v = false, nil
         if ok_m and m ~= nil then
-            local ok_v, v = pcall(sr.Mesh.visibility, m)
-            if ok_v and v then
-                local mn_val = nil
-                if type(sr.Mesh.name) == 'function' then
-                    local ok_mn, mn = pcall(sr.Mesh.name, m)
-                    if ok_mn and mn ~= nil then mn_val = mn end
-                end
-                if dead_map and mn_val ~= nil and (dead_map[mn_val] or dead_map[tonumber(mn_val)]) then
-                    is_wreck = true
-                end
-                local key_str = (mn_val ~= nil) and tostring(mn_val) or ('#' .. tostring(mi))
-                vis[#vis + 1] = key_str
-                if not cur_set[key_str] then
-                    cur_set[key_str] = true
-                    cur_cnt = cur_cnt + 1
-                end
+            ok_v, v = pcall(sr.Mesh.visibility, m)
+        end
+        if mask_bits then
+            mask_bits[mi] = (ok_v and v == true) and '1' or (ok_v and v == false) and '0' or '?'
+        end
+        if ok_v and v then
+            local mn_val = nil
+            if type(sr.Mesh.name) == 'function' then
+                local ok_mn, mn = pcall(sr.Mesh.name, m)
+                if ok_mn and mn ~= nil then mn_val = mn end
+            end
+            if dead_map and mn_val ~= nil and (dead_map[mn_val] or dead_map[tonumber(mn_val)]) then
+                is_wreck = true
+            end
+            local key_str = (mn_val ~= nil) and tostring(mn_val) or ('#' .. tostring(mi))
+            vis[#vis + 1] = key_str
+            if not cur_set[key_str] then
+                cur_set[key_str] = true
+                cur_cnt = cur_cnt + 1
             end
         end
+    end
+    if mask_bits and dead_masks[table.concat(mask_bits)] then
+        is_wreck = true
     end
     if hide_when_invisible and cur_cnt == 0 then
         return '', true
@@ -1205,7 +1250,10 @@ local function scan_targets(sr, world)
                                     else
                                         vis, is_done = inspect_unit_meshes(sr, u, label, x, y)
                                     end
-                                elseif kind == 'outpost' and (DESTROYED_MESH_HASHES[label] ~= nil or is_debug_enabled()) then
+                                elseif kind == 'outpost' and (DESTROYED_MESH_HASHES[label] ~= nil
+                                    or DESTROYED_MESH_MASKS[label] ~= nil
+                                    or DESTROYED_ANIM_MIN_L0[label] ~= nil
+                                    or is_debug_enabled()) then
                                     vis, is_done = inspect_unit_meshes(sr, u, label, x, y, false)
                                 elseif kind == 'blackbox' then
                                     vis, is_done = inspect_unit_meshes(sr, u, label, x, y, true)

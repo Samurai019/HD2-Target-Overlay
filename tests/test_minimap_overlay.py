@@ -505,6 +505,43 @@ class MinimapOverlayTests(unittest.TestCase):
         st[b'options'][b'hud_scale'] = 100
         st[b'options'][b'hud_offset'] = 0
 
+    def test_static_dead_masks_and_anim_thresholds(self):
+        inspect = self.mod[b'_inspect_unit_meshes']
+        st = self.mod[b'_state']
+        st[b'mission_time'] = 0.5  # fresh SOS join (before 3s dynamic baseline)
+
+        def make_sr(mask_str, l0=0):
+            return self.lua.eval('''(function(mask, l0)
+                return {
+                    Unit = {
+                        has_animation_state_machine = function() return true end,
+                        animation_get_state = function() return l0 end,
+                        num_meshes = function() return #mask end,
+                        mesh = function(_, i) return i end,
+                    },
+                    Mesh = {
+                        visibility = function(i) return mask:sub(i, i) == '1' end,
+                        name = function(i) return i end,
+                    },
+                }
+            end)''')(mask_str.encode('utf-8'), l0)
+
+        # 1. Colony large fabricator dead bitmask -> instant SOS recognition
+        _, dead1 = inspect(make_sr('11111100000111111111'), 1, b'colony_cyborg_spawner', 10.0, 20.0, False)
+        _, live1 = inspect(make_sr('11111111111000000000'), 2, b'colony_cyborg_spawner', 10.0, 20.0, False)
+        self.assertTrue(bool(dead1))
+        self.assertFalse(bool(live1))
+
+        # 2. Standard bot fabricator animation L0 >= 3 -> instant SOS recognition
+        _, dead2 = inspect(make_sr('1111', 3), 3, b'cyborg_spawner_factory', 10.0, 20.0, False)
+        _, live2 = inspect(make_sr('1111', 1), 4, b'cyborg_spawner_factory', 10.0, 20.0, False)
+        self.assertTrue(bool(dead2))
+        self.assertFalse(bool(live2))
+
+        # 3. Illuminate warp ship dead bitmask
+        _, dead3 = inspect(make_sr('1110001111100000'), 5, b'il_encounter_ship_landed', 10.0, 20.0, False)
+        self.assertTrue(bool(dead3))
+
     def test_mod_manager_zip_package_format(self):
         import json, re, struct, zipfile
         mod_src = (ROOT / 'mdl3-v2' / 'mod.lua').read_bytes()

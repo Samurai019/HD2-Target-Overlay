@@ -69,3 +69,6 @@ git commit -m "release(v2): Target Overlay <VERSION>"
 git push origin main
 gh release create v<VERSION> mdl3-v2/dist/Target-Overlay-<VERSION>-MDL3.zip --title "Target Overlay v<VERSION> (MDL3)" --notes "..."
 ```
+
+## 致谢（Credits）
+- 感谢 **[Objective Tracker](https://www.nexusmods.com/helldivers2/mods/16913)** 项目分享的静态残骸 `Mesh.visibility` 位掩码与建筑动画状态机完成阈值参考，帮助本 Mod 在中途 SOS 加入时也能第一时间识别已摧毁的虫巢、构筑者、光能飞碟与敌方支线设施。
