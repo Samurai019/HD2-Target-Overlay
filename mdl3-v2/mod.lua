@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.11 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.12 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.11'
+local VERSION = '2.15.12'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -422,26 +422,132 @@ local function is_in_mission_hub()
     return nil
 end
 
-local function player_info()
-    local D = rawget(_G, 'HD2Data')
-    if type(D) ~= 'table' or type(D.ready) ~= 'function' or type(D.player) ~= 'function' then
+local CAMERA_HASH = '465f4895f3dc98d1'
+
+local function get_main_camera_pose(sr, world)
+    if type(sr) ~= 'table' or world == nil then return nil end
+    -- Prefer World.debug_camera_pose (O(1), returns last rendered camera Matrix4x4)
+    if type(sr.World) == 'table' and type(sr.World.debug_camera_pose) == 'function' then
+        local ok, pose = pcall(sr.World.debug_camera_pose, world)
+        if ok and pose ~= nil then return pose end
+    end
+    -- Fallback: query main camera unit resource 465f4895f3dc98d1
+    if type(sr.World) == 'table' and type(sr.World.units_by_resource) == 'function'
+        and type(sr.IdString64) == 'table' and type(sr.IdString64.from_hex) == 'function'
+        and type(sr.Unit) == 'table' and type(sr.Unit.world_pose) == 'function' then
+        local ok_id, id64 = pcall(sr.IdString64.from_hex, CAMERA_HASH)
+        if ok_id and id64 ~= nil then
+            local ok_u, list = pcall(sr.World.units_by_resource, world, id64)
+            if ok_u and type(list) == 'table' then
+                for _, cu in pairs(list) do
+                    local ok_a, alive = pcall(sr.Unit.alive, cu)
+                    if ok_a and alive then
+                        local ok_n, n = pcall(sr.Unit.num_scene_graph_items, cu)
+                        if ok_n and type(n) == 'number' and n >= 1 then
+                            local ok_p, pose = pcall(sr.Unit.world_pose, cu, 1)
+                            if ok_p and pose ~= nil then return pose end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function find_local_player_by_camera(sr, world)
+    if type(sr) ~= 'table' or world == nil or type(sr.Matrix4x4) ~= 'table'
+        or type(sr.Matrix4x4.translation) ~= 'function' or type(sr.Matrix4x4.forward) ~= 'function' then
         return nil
     end
-    local ok_r, r = pcall(D.ready)
-    if not ok_r or not r then return nil end
-    local ok_p, pl = pcall(D.player)
-    if not ok_p or type(pl) ~= 'table' then return nil end
-    local px, py = nil, nil
-    if pl.position ~= nil then
-        local ok_xy, x, y = pcall(function() return pl.position.x, pl.position.y end)
-        if ok_xy and type(x) == 'number' and type(y) == 'number' then px, py = x, y end
+    local pose = get_main_camera_pose(sr, world)
+    if pose == nil then return nil end
+    local ok_t, tr = pcall(sr.Matrix4x4.translation, pose)
+    local ok_f, fw = pcall(sr.Matrix4x4.forward, pose)
+    if not (ok_t and tr ~= nil and ok_f and fw ~= nil) then return nil end
+    local cx, cy, cz = v3_xyz(sr, tr)
+    local fx, fy = v3_xyz(sr, fw)
+    if cx == nil or cy == nil or fx == nil or fy == nil then return nil end
+    local flen = math.sqrt(fx * fx + fy * fy)
+    if flen > 1e-4 then fx, fy = fx / flen, fy / flen else fx, fy = 0, 1 end
+
+    local ok_id, id64 = pcall(sr.IdString64.from_hex, PLAYER_HASH)
+    if not ok_id or id64 == nil then return nil end
+    local ok_u, list = pcall(sr.World.units_by_resource, world, id64)
+    if not ok_u or type(list) ~= 'table' then return nil end
+
+    local best_u, best_x, best_y, best_uid, best_score, best_dist = nil, nil, nil, nil, 1e9, 0
+    for _, u in pairs(list) do
+        local ok_a, alive = pcall(sr.Unit.alive, u)
+        if ok_a and alive then
+            local ux, uy = unit_pos(sr, u, 'player')
+            if ux ~= nil and uy ~= nil then
+                local dx, dy = ux - cx, uy - cy
+                local dist = math.sqrt(dx * dx + dy * dy)
+                local proj = dx * fx + dy * fy
+                local lat = math.abs(dx * fy - dy * fx)
+                -- First-person (~0m), third-person (1.5..5m ahead), vehicles (up to ~10m ahead)
+                if dist <= 12.0 and proj >= -1.5 then
+                    local score = dist + lat * 2.0
+                    if score < best_score then
+                        best_score = score
+                        best_dist = dist
+                        best_u = u
+                        best_x, best_y = ux, uy
+                        if type(sr.Unit.id) == 'function' then
+                            local ok_uid, uid = pcall(sr.Unit.id, u)
+                            best_uid = (ok_uid and type(uid) == 'number' and uid > 0) and uid or nil
+                        end
+                    end
+                end
+            end
+        end
     end
+    if best_u == nil then return nil end
     return {
-        x = px,
-        y = py,
-        unit = (type(pl.unit) == 'number' and pl.unit > 0) and pl.unit or nil,
-        alive = (pl.alive ~= false),
+        x = best_x,
+        y = best_y,
+        unit = best_uid,
+        unit_obj = best_u,
+        alive = true,
+        from_cam = true,
+        cam_x = cx,
+        cam_y = cy,
+        cam_z = cz or 0,
+        cam_dist = best_dist,
     }
+end
+
+local function player_info(sr, world)
+    local D = rawget(_G, 'HD2Data')
+    if type(D) == 'table' and type(D.ready) == 'function' and type(D.player) == 'function' then
+        local ok_r, r = pcall(D.ready)
+        if ok_r and r then
+            local ok_p, pl = pcall(D.player)
+            if ok_p and type(pl) == 'table' then
+                local px, py = nil, nil
+                if pl.position ~= nil then
+                    local ok_xy, x, y = pcall(function() return pl.position.x, pl.position.y end)
+                    if ok_xy and type(x) == 'number' and type(y) == 'number' then px, py = x, y end
+                end
+                local uid = (type(pl.unit) == 'number' and pl.unit > 0) and pl.unit or nil
+                if px ~= nil and py ~= nil then
+                    return {
+                        x = px,
+                        y = py,
+                        unit = uid,
+                        alive = (pl.alive ~= false),
+                    }
+                end
+            end
+        end
+    end
+    -- Zero-HD2Data fallback: lock onto the avatar_helldiver directly in front of the main camera.
+    if sr ~= nil and world ~= nil then
+        local ok_c, cam_pl = pcall(find_local_player_by_camera, sr, world)
+        if ok_c and cam_pl ~= nil then return cam_pl end
+    end
+    return nil
 end
 
 local function check_wrist_pad(sr, u)
@@ -465,6 +571,12 @@ end
 
 local function is_minimap_open(sr, world, pl)
     if pl ~= nil and not pl.alive then return false, false end
+    if pl ~= nil and pl.unit_obj ~= nil then
+        local ok_a, alive = pcall(sr.Unit.alive, pl.unit_obj)
+        if ok_a and alive then
+            return check_wrist_pad(sr, pl.unit_obj)
+        end
+    end
     local ok_id, id64 = pcall(sr.IdString64.from_hex, PLAYER_HASH)
     if not ok_id or id64 == nil then return false, false end
     local ok_u, list = pcall(sr.World.units_by_resource, world, id64)
@@ -472,7 +584,7 @@ local function is_minimap_open(sr, world, pl)
 
     local want_uid = pl and pl.unit or nil
     local px, py = pl and pl.x or nil, pl and pl.y or nil
-    local near_list = {}
+    local best_u, best_d2 = nil, 25.0 -- within 5m of local player position
     local all_alive = {}
 
     for _, u in pairs(list) do
@@ -485,36 +597,29 @@ local function is_minimap_open(sr, world, pl)
                     return check_wrist_pad(sr, u)
                 end
             end
-            local is_near = true
             if px ~= nil and py ~= nil then
                 local x, y = unit_pos(sr, u, 'player')
                 if x ~= nil and y ~= nil then
                     local dx, dy = x - px, y - py
-                    if dx * dx + dy * dy > 225.0 then
-                        is_near = false
+                    local d2 = dx * dx + dy * dy
+                    if d2 < best_d2 then
+                        best_d2 = d2
+                        best_u = u
                     end
                 end
-            end
-            if is_near then
-                near_list[#near_list + 1] = u
             end
         end
     end
 
-    -- If HD2Data provided our local player's unit id or position, NEVER fall back to `all_alive`
-    -- (e.g. while dropping in a Hellpod before our avatar_helldiver spawns), otherwise a teammate
-    -- opening their minimap across the map would flash markers on our screen!
-    if want_uid ~= nil and type(sr.Unit.id) == 'function' then
-        return false, false
+    -- Lock strictly onto the single closest avatar_helldiver within 5m of local player's position.
+    -- NEVER fall back to `all_alive` when local player position is known (prevents Hellpod teammate bleed).
+    if best_u ~= nil then
+        return check_wrist_pad(sr, best_u)
     end
-    local pool = (px ~= nil and py ~= nil) and near_list or ((#all_alive == 1) and all_alive or {})
-    local any_veh = false
-    for _, u in ipairs(pool) do
-        local w_open, in_veh = check_wrist_pad(sr, u)
-        if w_open then return true, in_veh end
-        if in_veh then any_veh = true end
+    if px == nil and py == nil and #all_alive == 1 then
+        return check_wrist_pad(sr, all_alive[1])
     end
-    return false, any_veh
+    return false, false
 end
 
 local function cluster_points(points, link_dist)
@@ -2329,8 +2434,17 @@ local function dump_nearby_units(sr, world, px, py)
     if not f then return end
     f:write(string.format('=== F9 Nearby Dump | ts=%s | pl=(%.1f,%.1f) | total=%d ===\n',
         os.date('%Y-%m-%d %H:%M:%S'), px, py, #near))
-    -- Also dump local player's animation state layers (for verifying vehicle/mech/turret minimap gestures)
+    -- Also dump local player's animation state layers & camera fallback match
     pcall(function()
+        local cam_pl = find_local_player_by_camera(sr, world)
+        if cam_pl then
+            local err_m = (px and py) and math.sqrt((cam_pl.x - px)^2 + (cam_pl.y - py)^2) or -1
+            f:write(string.format('  [CAM_FALLBACK] cam=(%.1f,%.1f,%.1f) dist=%.2fm -> matched uid=%s pos=(%.1f,%.1f) vs HD2Data err=%.2fm\n',
+                cam_pl.cam_x or 0, cam_pl.cam_y or 0, cam_pl.cam_z or 0, cam_pl.cam_dist or 0,
+                tostring(cam_pl.unit), cam_pl.x, cam_pl.y, err_m))
+        else
+            f:write('  [CAM_FALLBACK] no match\n')
+        end
         local ok_id, pid64 = pcall(sr.IdString64.from_hex, PLAYER_HASH)
         if ok_id and pid64 ~= nil then
             local ok_ul, plist = pcall(sr.World.units_by_resource, world, pid64)
@@ -2892,7 +3006,7 @@ function mod.on_update(ctx, dt)
         state.dirty = true
     end
 
-    local pl = player_info()
+    local pl = player_info(sr, world)
     local px, py = pl and pl.x or nil, pl and pl.y or nil
 
     -- F9 hotkey (only active when Debug Mode is enabled): dump nearby units within 25m to nearby_f9.log
