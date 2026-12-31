@@ -435,6 +435,36 @@ class MinimapOverlayTests(unittest.TestCase):
             self.assertEqual(int(st[b'options'][b'discover_radius']), 30)
             st[b'config_path'] = None
 
+    def test_custom_map_keybind_parsing(self):
+        parse_binds = self.mod[b'_parse_map_keybinds']
+        # 1. Default when file is missing or only has top-level Map = { ZoomIn = [...] }
+        cfg_default = b'// comment\nMap = {\n\tZoomIn = [ { trigger = "Hold" device_type = "PadDS" input = "R1" } ]\n}\n'
+        b0 = parse_binds(cfg_default)
+        self.assertEqual(b0[1][b'dev'], b'key')
+        self.assertEqual(b0[1][b'input'], b'tab')
+        self.assertEqual(b0[1][b'trigger'], b'Press')
+
+        # 2. Custom keyboard keybind with Hold trigger + gamepad entry ignored
+        cfg_key = b'''
+        Avatar = {
+            Map = [
+                { trigger = "Press" device_type = "PadDS" input = "TouchPad" }
+                { trigger = "Hold" device_type = "Keyboard" input = "m" }
+            ]
+        }
+        '''
+        b1 = parse_binds(cfg_key)
+        self.assertEqual(b1[1][b'dev'], b'key')
+        self.assertEqual(b1[1][b'input'], b'm')
+        self.assertEqual(b1[1][b'trigger'], b'Hold')
+
+        # 3. Custom mouse side button keybind
+        cfg_mouse = b'General = { Map = [ { trigger = "Tap" device_type = "Mouse" input = "MouseButton4" } ] }'
+        b2 = parse_binds(cfg_mouse)
+        self.assertEqual(b2[1][b'dev'], b'mouse')
+        self.assertEqual(b2[1][b'input'], b'MouseButton4')
+        self.assertEqual(b2[1][b'trigger'], b'Tap')
+
     def test_mod_manager_zip_package_format(self):
         import json, re, struct, zipfile
         mod_src = (ROOT / 'mdl3-v2' / 'mod.lua').read_bytes()

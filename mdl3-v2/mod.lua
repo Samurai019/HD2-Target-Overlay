@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.7 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.8 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.7'
+local VERSION = '2.15.8'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -300,6 +300,10 @@ local state = {
     key_zero = nil,
     key_f9 = nil,
     key_esc = nil,
+    key_tab = nil,
+    map_binds = nil,
+    map_bind_label = 'TAB',
+    veh_map_open = false,
 }
 
 local function clamp(v, lo, hi)
@@ -1775,6 +1779,200 @@ local function compute_map_center(px_world, py_world)
     return clamp(tx, -max_c, max_c), clamp(ty, -max_c, max_c), sc
 end
 
+local MOUSE_BIND_ALIASES = {
+    MouseButtonLeft = { 'left' },
+    MouseButtonRight = { 'right' },
+    MouseButtonMiddle = { 'middle' },
+    MouseButton4 = { 'extra_1', 'x1', 'mouse 4', 'button4' },
+    MouseButton5 = { 'extra_2', 'x2', 'mouse 5', 'button5' },
+}
+
+local function steam_id64_to_account(id64)
+    if type(id64) ~= 'string' or #id64 < 10 or #id64 > 20 then return nil end
+    local hi = tonumber(id64:sub(1, -10))
+    local lo = tonumber(id64:sub(-9))
+    if not hi or not lo then return nil end
+    local acc = (hi - 76561197) * 1e9 + (lo - 960265728)
+    if acc > 0 and acc < 4294967296 then
+        return string.format('%.0f', acc)
+    end
+    return nil
+end
+
+local function parse_map_keybinds(text)
+    local out = {}
+    if type(text) == 'string' and text ~= '' then
+        local clean = text:gsub('//[^\r\n]*', '')
+        for _, body in clean:gmatch('([%w_]+)%s*=%s*(%b{})') do
+            for name, arr in body:sub(2, -2):gmatch('([%w_]+)%s*=%s*(%b[])') do
+                if name == 'Map' then
+                    for entry in arr:sub(2, -2):gmatch('%b{}') do
+                        local f = {}
+                        for k, v in entry:gmatch('([%w_]+)%s*=%s*"([^"]*)"') do f[k] = v end
+                        for k, v in entry:gmatch('([%w_]+)%s*=%s*([^%s"{}%[%]]+)') do
+                            if f[k] == nil then f[k] = v end
+                        end
+                        if (f.device_type == 'Keyboard' or f.device_type == 'Mouse')
+                            and type(f.input) == 'string' and f.input ~= '' then
+                            out[#out + 1] = {
+                                dev = (f.device_type == 'Mouse') and 'mouse' or 'key',
+                                input = f.input,
+                                trigger = f.trigger or 'Press',
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if #out == 0 then
+        out[1] = { dev = 'key', input = 'tab', trigger = 'Press' }
+    end
+    return out
+end
+
+local function find_input_settings_text(sr)
+    local function get_env(name)
+        if type(os) ~= 'table' or type(os.getenv) ~= 'function' then return nil end
+        local ok, v = pcall(os.getenv, name)
+        if ok and type(v) == 'string' and v ~= '' then return v end
+        return nil
+    end
+    local cands = {}
+    local appdata = get_env('APPDATA')
+    if appdata then
+        local base = appdata:gsub('\\', '/'):gsub('/+$', '')
+        if type(sr) == 'table' and type(sr.Network) == 'table' and type(sr.Network.peer_id) == 'function' then
+            local ok_p, peer = pcall(sr.Network.peer_id)
+            if ok_p and peer ~= nil and tostring(peer) ~= '' then
+                cands[#cands + 1] = base .. '/Arrowhead/Helldivers2/saves/' .. tostring(peer) .. '_input_settings.config'
+            end
+        end
+        cands[#cands + 1] = base .. '/Arrowhead/Helldivers2/input_settings.config'
+    end
+    local seen = {}
+    local roots = {
+        { get_env('SteamPath'), '' },
+        { get_env('ProgramFiles(x86)'), '/Steam' },
+        { get_env('ProgramFiles'), '/Steam' },
+        { 'D:/Steam', '' },
+        { 'E:/Steam', '' },
+    }
+    for _, r in ipairs(roots) do
+        if type(r[1]) == 'string' and r[1] ~= '' then
+            local root = r[1]:gsub('\\', '/'):gsub('/+$', '') .. r[2]
+            local key = root:lower()
+            if not seen[key] then
+                seen[key] = true
+                local vdf = read_raw_file(root .. '/config/loginusers.vdf')
+                if vdf then
+                    local recent, others = {}, {}
+                    for id64, body in vdf:gmatch('"(7656%d+)"%s*(%b{})') do
+                        local acc = steam_id64_to_account(id64)
+                        if acc then
+                            if body:match('"MostRecent"%s*"1"') then
+                                recent[#recent + 1] = acc
+                            else
+                                others[#others + 1] = acc
+                            end
+                        end
+                    end
+                    for _, acc in ipairs(others) do recent[#recent + 1] = acc end
+                    for i = 1, math.min(#recent, 8) do
+                        cands[#cands + 1] = root .. '/userdata/' .. recent[i] .. '/553850/remote/input_settings.config'
+                    end
+                end
+            end
+        end
+    end
+    for _, path in ipairs(cands) do
+        local text = read_raw_file(path)
+        if text then return text end
+    end
+    return nil
+end
+
+local function resolve_map_binds(sr)
+    local raw_binds = parse_map_keybinds(find_input_settings_text(sr))
+    local resolved = {}
+    local K = sr and sr.Keyboard
+    local M = sr and sr.Mouse
+    for _, b in ipairs(raw_binds) do
+        if b.dev == 'key' and type(K) == 'table' and type(K.button_index) == 'function' then
+            local ok, idx = pcall(K.button_index, b.input)
+            if (not ok or not idx) and type(b.input) == 'string' then
+                ok, idx = pcall(K.button_index, b.input:lower())
+            end
+            if ok and idx then
+                resolved[#resolved + 1] = {
+                    dev = 'key', idx = idx, trigger = b.trigger or 'Press',
+                    label = string.upper(b.input), was_down = false,
+                }
+            end
+        elseif b.dev == 'mouse' and type(M) == 'table' and type(M.button_index) == 'function' then
+            local aliases = MOUSE_BIND_ALIASES[b.input] or { b.input:lower() }
+            for _, alias in ipairs(aliases) do
+                local ok, idx = pcall(M.button_index, alias)
+                if ok and idx then
+                    resolved[#resolved + 1] = {
+                        dev = 'mouse', idx = idx, trigger = b.trigger or 'Press',
+                        label = string.upper(b.input), was_down = false,
+                    }
+                    break
+                end
+            end
+        end
+    end
+    if #resolved == 0 and state.key_tab then
+        resolved[1] = { dev = 'key', idx = state.key_tab, trigger = 'Press', label = 'TAB', was_down = false }
+    end
+    state.map_binds = resolved
+    state.map_bind_label = (resolved[1] and resolved[1].label) or 'TAB'
+end
+
+local function poll_vehicle_map_binds(sr)
+    local binds = state.map_binds
+    if type(binds) ~= 'table' or #binds == 0 then return end
+    local K = sr and sr.Keyboard
+    local M = sr and sr.Mouse
+    local hold_mode = false
+    local hold_down = false
+    local edge_pressed = false
+    for i = 1, #binds do
+        local b = binds[i]
+        local down = false
+        local pressed = false
+        if b.dev == 'key' and type(K) == 'table' then
+            if type(K.button) == 'function' then
+                local ok_d, dv = pcall(K.button, b.idx)
+                if ok_d and type(dv) == 'number' and dv > 0.5 then down = true end
+            end
+            if type(K.pressed) == 'function' then
+                local ok_p, pv = pcall(K.pressed, b.idx)
+                if ok_p and pv then pressed = true end
+            elseif down and not b.was_down then
+                pressed = true
+            end
+        elseif b.dev == 'mouse' and type(M) == 'table' and type(M.button) == 'function' then
+            local ok_d, dv = pcall(M.button, b.idx)
+            if ok_d and type(dv) == 'number' and dv > 0.5 then down = true end
+            if down and not b.was_down then pressed = true end
+        end
+        b.was_down = down
+        if b.trigger == 'Hold' then
+            hold_mode = true
+            if down then hold_down = true end
+        elseif pressed then
+            edge_pressed = true
+        end
+    end
+    if hold_mode then
+        state.veh_map_open = hold_down
+    elseif edge_pressed then
+        state.veh_map_open = not state.veh_map_open
+    end
+end
+
 local function init_inputs(sr)
     if state.mouse_inited then return end
     state.mouse_inited = true
@@ -1811,6 +2009,7 @@ local function init_inputs(sr)
         state.key_esc = (ok5 and k5) or false
         state.key_tab = (ok6 and k6) or false
     end
+    pcall(resolve_map_binds, sr)
 end
 
 local function update_esc_menu_state(sr, wrist_open)
@@ -2329,6 +2528,7 @@ local mod = {
     _hud_warp = hud_warp,
     _effective_pan_gain = effective_pan_gain,
     _update_mouse_ema = update_mouse_ema,
+    _parse_map_keybinds = parse_map_keybinds,
     _state = state,
 }
 
@@ -2471,13 +2671,9 @@ function mod.on_update(ctx, dt)
     if wrist_open or not in_vehicle or (pl ~= nil and not pl.alive) then
         -- Whenever wrist-pad animation is active, the player is on foot -> never latch veh_map_open.
         state.veh_map_open = false
-    elseif (not state.prev_raw_wrist_open) and (not state.esc_open) and state.key_tab
-        and type(sr.Keyboard) == 'table' and type(sr.Keyboard.pressed) == 'function' then
-        -- Only toggle vehicle minimap when NOT closing an on-foot wrist-pad map (prev_raw_wrist_open == false).
-        local ok_t, tab_p = pcall(sr.Keyboard.pressed, state.key_tab)
-        if ok_t and tab_p then
-            state.veh_map_open = not state.veh_map_open
-        end
+    elseif (not state.prev_raw_wrist_open) and (not state.esc_open) then
+        -- Support custom Map keybinds (keyboard or mouse buttons, Press/Tap/Hold) from input_settings.config.
+        poll_vehicle_map_binds(sr)
     end
     state.prev_raw_wrist_open = wrist_open
     local open = wrist_open or (in_vehicle and state.veh_map_open)
