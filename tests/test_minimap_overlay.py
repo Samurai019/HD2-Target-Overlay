@@ -809,6 +809,240 @@ class MinimapOverlayTests(unittest.TestCase):
             expected_src = mod_src.replace(b'local IS_PACKED_ADDON = false', b'local IS_PACKED_ADDON = true', 1)
             self.assertEqual(patch[200 : 200 + src_len], expected_src)
 
+    def test_mission_mode_and_state_reset_across_missions(self):
+        # Simulate finishing a Horde mission, returning to ship, then entering a new mission.
+        self.lua.execute(
+            b'''
+            local mod = ...
+            local st = mod._state
+            st.config_path = ''
+            mod.on_enable()
+            _G.HD2Data = {
+                mission = function() return { in_mission = true } end,
+                ready = function() return false end,
+            }
+            local world = {}
+            _G.stingray = {
+                Application = { main_world = function() return world end },
+                World = {
+                    num_units = function() return 500 end,
+                    units_by_resource = function() return {} end,
+                },
+                IdString64 = { from_hex = function(h) return h end },
+                Unit = { alive = function() return false end },
+            }
+            -- Frame 1: enter Mission 1, simulate Horde mode + leftover markers/silos
+            mod.on_update(nil, 0.016)
+            st.mission_mode = 'Horde'
+            st.silo_spots = { { x = 10, y = 20 } }
+            st.markers = { { x = 10, y = 20, kind = 'destroy' } }
+            st.holo_est_half = 127
+            st.world_est_half = 127
+            st.accum = 0.2
+
+            -- Leave Mission 1 -> back on ship
+            _G.HD2Data.mission = function() return { in_mission = false } end
+            mod.on_update(nil, 0.016)
+            assert(st.in_mission == false, 'expected in_mission=false on ship')
+            assert(st.mission_mode == nil, 'mission_mode must be cleared when leaving mission')
+
+            -- Enter Mission 2 -> stale markers/silos/estimates must be cleared & immediate scan armed
+            _G.HD2Data.mission = function() return { in_mission = true } end
+            st.accum = 0.1
+            mod.on_update(nil, 0.016)
+            assert(st.in_mission == true)
+            assert(#st.silo_spots == 0, 'silo_spots must reset on new mission')
+            assert(#st.markers == 0, 'markers must reset on new mission')
+            assert(st.holo_est_half == nil and st.world_est_half == nil)
+            ''',
+            self.mod,
+        )
+
+    def test_zero_hd2data_objective_proximity_discovery(self):
+        # Without HD2Data, is_objective_discovered must still work via camera-fallback player_info.
+        near_hit, far_hit = self.lua.execute(
+            b'''
+            local mod = ...
+            local st = mod._state
+            st.config_path = ''
+            mod.on_enable()
+            _G.HD2Data = nil
+            local p_unit = { id = 77 }
+            local sr = {
+                Vector3 = {
+                    x = function(v) return v[1] end,
+                    y = function(v) return v[2] end,
+                    z = function(v) return v[3] end,
+                },
+                Matrix4x4 = {
+                    translation = function() return { 100.0, 197.0, 2.0 } end,
+                    forward = function() return { 0.0, 1.0, 0.0 } end,
+                },
+                World = {
+                    debug_camera_pose = function() return {} end,
+                    units_by_resource = function(_, id) return { p_unit } end,
+                },
+                IdString64 = { from_hex = function(h) return h end },
+                Unit = {
+                    alive = function() return true end,
+                    world_position = function() return { 100.0, 200.0, 0.0 } end,
+                    id = function() return 77 end,
+                },
+            }
+            local far_d = mod._is_objective_discovered(180.0, 200.0, sr, {})
+            local near_d = mod._is_objective_discovered(110.0, 200.0, sr, {})
+            return near_d, far_d
+            ''',
+            self.mod,
+        )
+        self.assertTrue(near_hit)
+        self.assertFalse(far_hit)
+
+    def test_bracket_keys_enforce_min_scale_on_small_map_tier2(self):
+        sc_after = self.lua.execute(
+            b'''
+            local mod = ...
+            local st = mod._state
+            st.config_path = ''
+            mod.on_enable()
+            st.world_half = 130.0
+            st.zoom_tier = 2
+            st.scale = 224.0 / 130.0
+            st.zoom_to = st.scale
+            st.zoom_t = 1.0
+            local sr = {
+                Keyboard = {
+                    button_index = function(k) return k end,
+                    pressed = function(k) return k == '[' end,
+                },
+            }
+            mod._poll_map_inputs(sr, 0, 0, 0.016, 0, 0)
+            return st.scale
+            ''',
+            self.mod,
+        )
+        self.assertAlmostEqual(sc_after, 224.0 / 125.0, places=4)
+
+    def test_wrist_layers_unpack_and_vehicle_detection(self):
+        open_stand, open_prone, closed, in_veh = self.lua.execute(
+            b'''
+            local mod = ...
+            local st = mod._state
+            st.config_path = ''
+            mod.on_enable()
+            local anim_l9, anim_l10, anim_l11, anim_l13, anim_l27 = 0, 0, 0, 3, 2
+            local function make_layers()
+                return 0,0,0,0,0,0,0,0,0, anim_l9, anim_l10, anim_l11, 0, anim_l13,
+                       0,0,0,0,0,0,0,0,0,0,0,0,0, anim_l27
+            end
+            local p_unit = {}
+            local world = {}
+            _G.HD2Data = {
+                mission = function() return { in_mission = true } end,
+                ready = function() return true end,
+                player = function() return { position = { x = 10, y = 20 }, unit = 1, alive = true } end,
+            }
+            _G.stingray = {
+                Application = { main_world = function() return world end },
+                World = {
+                    num_units = function() return 500 end,
+                    units_by_resource = function(_, id)
+                        if id == '4d1c334d294dfa97' then return { p_unit } end
+                        return {}
+                    end,
+                },
+                IdString64 = { from_hex = function(h) return h end },
+                Unit = {
+                    alive = function() return true end,
+                    id = function() return 1 end,
+                    has_animation_state_machine = function() return true end,
+                    animation_get_state = function() return make_layers() end,
+                },
+                Keyboard = {
+                    button_index = function(k) return k end,
+                    pressed = function(k) return k == 'tab' and anim_l13 == 50 end,
+                    button = function() return 0 end,
+                },
+            }
+            -- Standing wrist open (L11=5, L27=5)
+            anim_l11, anim_l27 = 5, 5
+            mod.on_update(nil, 0.016)
+            local r_stand = st.map_open
+            -- Prone wrist open (L11=8, L27=5)
+            anim_l11, anim_l27 = 8, 5
+            mod.on_update(nil, 0.016)
+            local r_prone = st.map_open
+            -- Closed (L27=2)
+            anim_l27 = 2
+            mod.on_update(nil, 0.016)
+            local r_closed = st.map_open
+            -- Vehicle mode (L9=294, L10=688, L13=50) + Tab toggle
+            anim_l9, anim_l10, anim_l13, anim_l27 = 294, 688, 50, 2
+            mod.on_update(nil, 0.016)
+            local r_veh = st.map_open
+            return r_stand, r_prone, r_closed, r_veh
+            ''',
+            self.mod,
+        )
+        self.assertTrue(open_stand)
+        self.assertTrue(open_prone)
+        self.assertFalse(closed)
+        self.assertTrue(in_veh)
+
+    def test_blackbox_kind_briefcase_uses_blackbox_node(self):
+        mx, my = self.lua.execute(
+            b'''
+            local mod = ...
+            local st = mod._state
+            st.config_path = ''
+            mod.on_enable()
+            local briefcase_u = {}
+            local world = {}
+            _G.HD2Data = {
+                mission = function() return { in_mission = true } end,
+                ready = function() return false end,
+            }
+            _G.stingray = {
+                Application = { main_world = function() return world end },
+                World = {
+                    num_units = function() return 500 end,
+                    units_by_resource = function(_, id)
+                        if id == '90001feac563d6a1' then return { briefcase_u } end
+                        return {}
+                    end,
+                },
+                IdString64 = { from_hex = function(h) return h end },
+                IdString32 = { from_hex = function(h) return h end },
+                Vector3 = {
+                    x = function(v) return v[1] end,
+                    y = function(v) return v[2] end,
+                    z = function(v) return v[3] end,
+                },
+                Unit = {
+                    alive = function() return true end,
+                    has_node = function(_, nid) return nid == '3c9e8cfd' end,
+                    node = function(_, nid) return 99 end,
+                    world_position = function(_, idx)
+                        if idx == 99 then return { 123.0, -45.0, 0.0 } end
+                        return { 0.0, 0.0, 0.0 }
+                    end,
+                    num_meshes = function() return 1 end,
+                    mesh = function() return {} end,
+                },
+                Mesh = {
+                    visibility = function() return true end,
+                    name = function() return 12345 end,
+                },
+            }
+            mod.on_update(nil, 0.016)
+            assert(#st.markers == 1, 'expected 1 briefcase marker')
+            return st.markers[1].x, st.markers[1].y
+            ''',
+            self.mod,
+        )
+        self.assertAlmostEqual(mx, 123.0, places=2)
+        self.assertAlmostEqual(my, -45.0, places=2)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

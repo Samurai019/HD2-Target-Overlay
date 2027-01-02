@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.17 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.16.0 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.17'
+local VERSION = '2.16.0'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -20,6 +20,7 @@ local CONFIG_FILENAME = 'TargetOverlay2.cfg'
 local CONFIG_PATH = nil
 local SCAN_LOG_PATH = nil
 local NEARBY_LOG_PATH = nil
+local PERF_LOG_PATH = nil
 do
     local ok_g, appdata = pcall(function()
         if type(os) == 'table' and type(os.getenv) == 'function' then
@@ -32,6 +33,7 @@ do
         CONFIG_PATH = appdata .. '\\MDL\\Helldivers2\\' .. CONFIG_FILENAME
         SCAN_LOG_PATH = appdata .. '\\MDL\\Helldivers2\\Mods\\TargetOverlay2\\last_scan.log'
         NEARBY_LOG_PATH = appdata .. '\\MDL\\Helldivers2\\Mods\\TargetOverlay2\\nearby_f9.log'
+        PERF_LOG_PATH = appdata .. '\\MDL\\Helldivers2\\Mods\\TargetOverlay2\\perf_' .. VERSION .. '.log'
     end
 end
 local PLAYER_HASH = '4d1c334d294dfa97'
@@ -58,7 +60,6 @@ local MAP_300_HALF = 301.41
 local MAP_280_HALF = 281.99
 local MAP_225_HALF = 225.28 -- exact midpoint of N1 variants: 215.04m (Commando, frac=0.20) & 235.52m (Standard N1, frac=0.22)
 local MAP_150_HALF = 126.98 -- verified live Eradicate/Horde radius (d_2d70=0.114 -> 0.124*1024 = 126.98m)
-local MAP_PRESETS = {399.36, 359.64, 350.00, 333.00, 301.41, 281.99, 225.28, 126.98}
 -- Verified high-frequency Mega-City street/building hashes (absent on wilderness maps)
 local CITY_SIGNATURE_HASHES = {
     '68d8727c38c686ab',
@@ -73,7 +74,6 @@ local PLAYABLE_RULER_HASH = 'be100e137a1b7672'
 local SHIP_HOLO_ANCHOR_HASH = '4bacf7ef893546f9'
 local SHIP_HOLO_BASE_SCALE = 6.6
 local SHIP_HOLO_LOADOUT_ZOOM = 11.0 / 6.6
-local CURSOR_DISC_RADIUS = 200.0 -- exact native: 448.0 * 0.5 - 24.0 = 200.0px
 
 -- Exact 3 vanilla zoom scales & 2-stage pan pipeline (mouse_smoothing_frames + pan_speed ramp)
 local ZOOM_SCALES = {0.560897, 1.500000, 3.000000}
@@ -263,6 +263,12 @@ local OPTION_SPECS = {
         description = '显示校准十字/状态栏，并启用F9抓取与扫描日志。'},
 }
 
+local OPTION_SPEC_BY_KEY = {}
+for i = 1, #OPTION_SPECS do
+    local s = OPTION_SPECS[i]
+    OPTION_SPEC_BY_KEY[s.key] = s
+end
+
 local function default_options()
     local opts = { hud_map_center = false }
     for _, s in ipairs(OPTION_SPECS) do opts[s.key] = s.default end
@@ -282,7 +288,6 @@ local state = {
     option_links = {},
     accum = 0,
     world_half = MAP_WORLD_HALF,
-    preset_idx = 1,
     manual_size = false,
     size_detected = false,
     holo_accum = 0,
@@ -293,7 +298,6 @@ local state = {
     holo_est_half = nil,
     world_est_half = nil,
     mission_time = 0,
-    max_extent = 0,
     zoom_tier = 2, -- vanilla starts at Medium (1.500000) on fresh mission
     scale = ZOOM_SCALES[2],
     zoom_from = ZOOM_SCALES[2],
@@ -350,10 +354,34 @@ local state = {
     key_esc = nil,
     key_tab = nil,
     map_binds = nil,
-    map_bind_label = 'TAB',
     game_hud_synced = false,
     veh_map_open = false,
 }
+
+local function current_map_radius()
+    if state.options and state.options.hud_map_center then
+        return MAP_RADIUS_CENTER
+    end
+    return MAP_RADIUS
+end
+
+local function current_cursor_disc_radius()
+    return current_map_radius() - 24.0
+end
+
+local function sync_min_scale()
+    if not (state.world_half and state.world_half > 0) then return end
+    local min_sc = current_map_radius() / state.world_half
+    if state.zoom_tier == 1 then
+        state.scale = min_sc
+        state.zoom_to = min_sc
+        state.zoom_t = 1.0
+    elseif (state.scale or 0) < min_sc then
+        state.scale = min_sc
+        state.zoom_to = math.max(state.zoom_to or min_sc, min_sc)
+        state.zoom_t = 1.0
+    end
+end
 
 local function clamp(v, lo, hi)
     if v < lo then return lo end
@@ -367,13 +395,37 @@ local function smoothstep(t)
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 end
 
+local function v3_xyz_raw(V3, v)
+    return V3.x(v), V3.y(v), V3.z(v)
+end
+
 local function v3_xyz(sr, v)
     if v == nil then return nil end
-    local ok, x, y, z = pcall(function()
-        return sr.Vector3.x(v), sr.Vector3.y(v), sr.Vector3.z(v)
-    end)
+    local V3 = sr and sr.Vector3
+    if type(V3) ~= 'table' then return nil end
+    local ok, x, y, z = pcall(v3_xyz_raw, V3, v)
     if not ok or type(x) ~= 'number' or type(y) ~= 'number' then return nil end
     return x, y, (type(z) == 'number' and z or 0)
+end
+
+local function read_xy(pos)
+    return pos.x, pos.y
+end
+
+-- NOTE: Stingray IdString64 / IdString32 are allocated from a per-frame temporary pool and
+-- MUST NOT be cached across frames (cached handles become invalid on the next frame).
+local function get_id64(sr, hex)
+    local I64 = sr and sr.IdString64
+    if type(I64) ~= 'table' or type(I64.from_hex) ~= 'function' then return nil end
+    local ok, id = pcall(I64.from_hex, hex)
+    return (ok and id ~= nil) and id or nil
+end
+
+local function get_id32(sr, hex)
+    local I32 = sr and sr.IdString32
+    if type(I32) ~= 'table' or type(I32.from_hex) ~= 'function' then return nil end
+    local ok, id = pcall(I32.from_hex, hex)
+    return (ok and id ~= nil) and id or nil
 end
 
 local function is_placeholder(x, y)
@@ -388,9 +440,8 @@ local function is_valid_xy(x, y)
 end
 
 local function node_pos(sr, unit, hex_id)
-    if not sr.IdString32 or not sr.IdString32.from_hex then return nil end
-    local ok_id, nid = pcall(sr.IdString32.from_hex, hex_id)
-    if not ok_id or nid == nil then return nil end
+    local nid = get_id32(sr, hex_id)
+    if nid == nil then return nil end
     local ok_h, has = pcall(sr.Unit.has_node, unit, nid)
     if not ok_h or not has then return nil end
     local ok_n, idx = pcall(sr.Unit.node, unit, nid)
@@ -451,10 +502,9 @@ local function get_main_camera_pose(sr, world)
     end
     -- Fallback: query main camera unit resource 465f4895f3dc98d1
     if type(sr.World) == 'table' and type(sr.World.units_by_resource) == 'function'
-        and type(sr.IdString64) == 'table' and type(sr.IdString64.from_hex) == 'function'
         and type(sr.Unit) == 'table' and type(sr.Unit.world_pose) == 'function' then
-        local ok_id, id64 = pcall(sr.IdString64.from_hex, CAMERA_HASH)
-        if ok_id and id64 ~= nil then
+        local id64 = get_id64(sr, CAMERA_HASH)
+        if id64 ~= nil then
             local ok_u, list = pcall(sr.World.units_by_resource, world, id64)
             if ok_u and type(list) == 'table' then
                 for _, cu in pairs(list) do
@@ -489,8 +539,8 @@ local function find_local_player_by_camera(sr, world)
     local flen = math.sqrt(fx * fx + fy * fy)
     if flen > 1e-4 then fx, fy = fx / flen, fy / flen else fx, fy = 0, 1 end
 
-    local ok_id, id64 = pcall(sr.IdString64.from_hex, PLAYER_HASH)
-    if not ok_id or id64 == nil then return nil end
+    local id64 = get_id64(sr, PLAYER_HASH)
+    if id64 == nil then return nil end
     local ok_u, list = pcall(sr.World.units_by_resource, world, id64)
     if not ok_u or type(list) ~= 'table' then return nil end
 
@@ -501,11 +551,12 @@ local function find_local_player_by_camera(sr, world)
             local ux, uy = unit_pos(sr, u, 'player')
             if ux ~= nil and uy ~= nil then
                 local dx, dy = ux - cx, uy - cy
-                local dist = math.sqrt(dx * dx + dy * dy)
+                local d2 = dx * dx + dy * dy
                 local proj = dx * fx + dy * fy
-                local lat = math.abs(dx * fy - dy * fx)
                 -- First-person (~0m), third-person (1.5..5m ahead), vehicles (up to ~10m ahead)
-                if dist <= 12.0 and proj >= -1.5 then
+                if d2 <= 144.0 and proj >= -1.5 then
+                    local dist = math.sqrt(d2)
+                    local lat = math.abs(dx * fy - dy * fx)
                     local score = dist + lat * 2.0
                     if score < best_score then
                         best_score = score
@@ -545,7 +596,7 @@ local function player_info(sr, world)
             if ok_p and type(pl) == 'table' then
                 local px, py = nil, nil
                 if pl.position ~= nil then
-                    local ok_xy, x, y = pcall(function() return pl.position.x, pl.position.y end)
+                    local ok_xy, x, y = pcall(read_xy, pl.position)
                     if ok_xy and type(x) == 'number' and type(y) == 'number' then px, py = x, y end
                 end
                 local uid = (type(pl.unit) == 'number' and pl.unit > 0) and pl.unit or nil
@@ -568,12 +619,9 @@ local function player_info(sr, world)
     return nil
 end
 
-local function check_wrist_pad(sr, u)
-    local ok_h, has_sm = pcall(sr.Unit.has_animation_state_machine, u)
-    if not ok_h or not has_sm then return false, false end
-    local res = {pcall(sr.Unit.animation_get_state, u)}
-    if not res[1] then return false, false end
-    local l9, l10, l11, l13, l27 = res[9 + 2], res[10 + 2], res[11 + 2], res[13 + 2], res[27 + 2]
+-- Zero-table-allocation unpack of Unit.animation_get_state (0-based layers L0..L27; pcall prepends ok).
+local function eval_wrist_layers(ok, _0,_1,_2,_3,_4,_5,_6,_7,_8, l9, l10, l11, _12, l13, _14,_15,_16,_17,_18,_19,_20,_21,_22,_23,_24,_25,_26, l27)
+    if not ok then return false, false end
     -- Standing/crouching: L11=3(opening)/5(open), L27=5
     -- Prone:              L11=6(opening)/8(open), L27=5
     -- First frame of close (any stance): L27 drops 5 -> 2 immediately.
@@ -587,21 +635,58 @@ local function check_wrist_pad(sr, u)
     return wrist_open, in_vehicle
 end
 
+local function check_wrist_pad(sr, u)
+    local ok_h, has_sm = pcall(sr.Unit.has_animation_state_machine, u)
+    if not ok_h or not has_sm then return false, false end
+    return eval_wrist_layers(pcall(sr.Unit.animation_get_state, u))
+end
+
 local function is_minimap_open(sr, world, pl)
-    if pl ~= nil and not pl.alive then return false, false end
+    if pl ~= nil and not pl.alive then
+        state.local_player_unit = nil
+        return false, false
+    end
     if pl ~= nil and pl.unit_obj ~= nil then
         local ok_a, alive = pcall(sr.Unit.alive, pl.unit_obj)
         if ok_a and alive then
+            state.local_player_unit = pl.unit_obj
             return check_wrist_pad(sr, pl.unit_obj)
         end
     end
-    local ok_id, id64 = pcall(sr.IdString64.from_hex, PLAYER_HASH)
-    if not ok_id or id64 == nil then return false, false end
-    local ok_u, list = pcall(sr.World.units_by_resource, world, id64)
-    if not ok_u or type(list) ~= 'table' then return false, false end
 
     local want_uid = pl and pl.unit or nil
     local px, py = pl and pl.x or nil, pl and pl.y or nil
+
+    -- Fast path: reuse cached local player unit if still alive and matching UID / proximity
+    local cached_u = state.local_player_unit
+    if cached_u ~= nil then
+        local ok_a, alive = pcall(sr.Unit.alive, cached_u)
+        if ok_a and alive then
+            local valid = false
+            if want_uid ~= nil and type(sr.Unit.id) == 'function' then
+                local ok_uid, uid = pcall(sr.Unit.id, cached_u)
+                valid = (ok_uid and uid == want_uid)
+            elseif px ~= nil and py ~= nil then
+                local x, y = unit_pos(sr, cached_u, 'player')
+                if x ~= nil and y ~= nil then
+                    local dx, dy = x - px, y - py
+                    valid = (dx * dx + dy * dy < 25.0)
+                end
+            else
+                valid = true
+            end
+            if valid then
+                return check_wrist_pad(sr, cached_u)
+            end
+        end
+        state.local_player_unit = nil
+    end
+
+    local id64 = get_id64(sr, PLAYER_HASH)
+    if id64 == nil then return false, false end
+    local ok_u, list = pcall(sr.World.units_by_resource, world, id64)
+    if not ok_u or type(list) ~= 'table' then return false, false end
+
     local best_u, best_d2 = nil, 25.0 -- within 5m of local player position
     local all_alive = {}
 
@@ -612,6 +697,7 @@ local function is_minimap_open(sr, world, pl)
             if want_uid ~= nil and type(sr.Unit.id) == 'function' then
                 local ok_uid, uid = pcall(sr.Unit.id, u)
                 if ok_uid and uid == want_uid then
+                    state.local_player_unit = u
                     return check_wrist_pad(sr, u)
                 end
             end
@@ -632,9 +718,11 @@ local function is_minimap_open(sr, world, pl)
     -- Lock strictly onto the single closest avatar_helldiver within 5m of local player's position.
     -- NEVER fall back to `all_alive` when local player position is known (prevents Hellpod teammate bleed).
     if best_u ~= nil then
+        state.local_player_unit = best_u
         return check_wrist_pad(sr, best_u)
     end
     if px == nil and py == nil and #all_alive == 1 then
+        state.local_player_unit = all_alive[1]
         return check_wrist_pad(sr, all_alive[1])
     end
     return false, false
@@ -697,7 +785,7 @@ local function extract_event_xy(e)
     if type(e) ~= 'table' then return nil, nil end
     local p = e.position
     if p ~= nil then
-        local ok, x, y = pcall(function() return p.x, p.y end)
+        local ok, x, y = pcall(read_xy, p)
         if ok and type(x) == 'number' and type(y) == 'number' then return x, y end
     end
     if type(e.x) == 'number' and type(e.y) == 'number' then return e.x, e.y end
@@ -755,13 +843,14 @@ local function record_explosion(e)
     end
 end
 
-local function is_unit_destroyed(sr, u, x, y, kind)
+local function is_unit_destroyed(sr, u, x, y, kind, uid)
     if kind == 'credit' or kind == 'medal' or kind == 'blackbox' then return false end
-    if type(sr.Unit.id) == 'function' then
-        local ok_id, uid = pcall(sr.Unit.id, u)
-        if ok_id and type(uid) == 'number' and state.destroyed_units[uid] then
-            return true
-        end
+    if uid == nil and type(sr.Unit.id) == 'function' then
+        local ok_id, idv = pcall(sr.Unit.id, u)
+        if ok_id and type(idv) == 'number' then uid = idv end
+    end
+    if type(uid) == 'number' and state.destroyed_units[uid] then
+        return true
     end
     local spots = state.destroyed_spots
     for i = 1, #spots do
@@ -889,7 +978,7 @@ local function mesh_set_changed_heavily(base_set, cur_set)
     return (kept / base_cnt) <= 0.5
 end
 
-local function inspect_unit_meshes(sr, u, label, x, y, hide_when_invisible)
+local function inspect_unit_meshes(sr, u, label, x, y, hide_when_invisible, cached_uid)
     local anim_min = DESTROYED_ANIM_MIN_L0[label]
     if anim_min ~= nil and type(sr.Unit.has_animation_state_machine) == 'function'
         and type(sr.Unit.animation_get_state) == 'function' then
@@ -940,12 +1029,15 @@ local function inspect_unit_meshes(sr, u, label, x, y, hide_when_invisible)
 
     -- Generic auto-detect: compare against initial visible mesh baseline recorded after mission load
     if not is_wreck and cur_cnt >= 1 and (state.mission_time or 0) >= 3.0 then
-        local ukey = nil
-        if type(sr.Unit.id) == 'function' then
-            local ok_id, uid = pcall(sr.Unit.id, u)
-            if ok_id and type(uid) == 'number' and uid > 0 then ukey = 'u:' .. tostring(uid) end
+        local uid = cached_uid
+        if uid == nil and type(sr.Unit.id) == 'function' then
+            local ok_id, idv = pcall(sr.Unit.id, u)
+            if ok_id and type(idv) == 'number' and idv > 0 then uid = idv end
         end
-        if not ukey and x ~= nil and y ~= nil then
+        local ukey = nil
+        if type(uid) == 'number' and uid > 0 then
+            ukey = 'u:' .. tostring(uid)
+        elseif x ~= nil and y ~= nil then
             ukey = string.format('%s:%d:%d', tostring(label), math.floor(x / 4), math.floor(y / 4))
         end
         if ukey then
@@ -956,11 +1048,8 @@ local function inspect_unit_meshes(sr, u, label, x, y, hide_when_invisible)
                 end
             elseif mesh_set_changed_heavily(base, cur_set) then
                 is_wreck = true
-                if type(sr.Unit.id) == 'function' then
-                    local ok_id, uid = pcall(sr.Unit.id, u)
-                    if ok_id and type(uid) == 'number' and uid > 0 then
-                        state.destroyed_units[uid] = true
-                    end
+                if type(uid) == 'number' and uid > 0 then
+                    state.destroyed_units[uid] = true
                 end
             end
         end
@@ -975,18 +1064,50 @@ end
 -- Outposts, Stalker Lairs, and pickups are NEVER hidden by proximity.
 local OBJECTIVE_DISCOVER_RADIUS = 35.0
 
-local function any_player_near(x, y, radius_m)
+local function collect_player_positions(sr, world)
+    local pts = {}
+    local D = rawget(_G, 'HD2Data')
+    if type(D) == 'table' and type(D.players) == 'function' then
+        local ok, plist = pcall(D.players)
+        if ok and type(plist) == 'table' then
+            for _, p in pairs(plist) do
+                if type(p) == 'table' and p.position ~= nil then
+                    local ok_xy, px, py = pcall(read_xy, p.position)
+                    if ok_xy and type(px) == 'number' and type(py) == 'number' then
+                        pts[#pts + 1] = {x = px, y = py}
+                    end
+                end
+            end
+        end
+    end
+    if #pts == 0 then
+        local pl = player_info(sr, world)
+        if pl and pl.x ~= nil and pl.y ~= nil then
+            pts[1] = {x = pl.x, y = pl.y}
+        end
+    end
+    return pts
+end
+
+local function any_player_near(x, y, radius_m, sr, world, cached_players)
     if x == nil or y == nil then return false end
     local r2 = radius_m * radius_m
+    if type(cached_players) == 'table' then
+        for i = 1, #cached_players do
+            local p = cached_players[i]
+            local dx, dy = p.x - x, p.y - y
+            if dx * dx + dy * dy <= r2 then return true end
+        end
+        return false
+    end
     local D = rawget(_G, 'HD2Data')
-    if type(D) ~= 'table' then return false end
-    if type(D.players) == 'function' then
+    if type(D) == 'table' and type(D.players) == 'function' then
         local ok, plist = pcall(D.players)
         if ok and type(plist) == 'table' then
             local checked = false
             for _, p in pairs(plist) do
                 if type(p) == 'table' and p.position ~= nil then
-                    local ok_xy, px, py = pcall(function() return p.position.x, p.position.y end)
+                    local ok_xy, px, py = pcall(read_xy, p.position)
                     if ok_xy and type(px) == 'number' and type(py) == 'number' then
                         checked = true
                         local dx, dy = px - x, py - y
@@ -997,7 +1118,7 @@ local function any_player_near(x, y, radius_m)
             if checked then return false end
         end
     end
-    local pl = player_info()
+    local pl = player_info(sr, world)
     if pl and pl.x ~= nil and pl.y ~= nil then
         local dx, dy = pl.x - x, pl.y - y
         return (dx * dx + dy * dy <= r2)
@@ -1005,7 +1126,7 @@ local function any_player_near(x, y, radius_m)
     return false
 end
 
-local function is_objective_discovered(x, y)
+local function is_objective_discovered(x, y, sr, world, cached_players)
     local r2 = 30.0 * 30.0
     local disc = state.discovered_objs
     for i = 1, #disc do
@@ -1015,7 +1136,7 @@ local function is_objective_discovered(x, y)
     end
     local radius = (state.options and type(state.options.discover_radius) == 'number')
         and state.options.discover_radius or OBJECTIVE_DISCOVER_RADIUS
-    if any_player_near(x, y, radius) then
+    if any_player_near(x, y, radius, sr, world, cached_players) then
         disc[#disc + 1] = {x = x, y = y}
         return true
     end
@@ -1023,10 +1144,7 @@ local function is_objective_discovered(x, y)
 end
 
 local function option_spec_by_key(key)
-    for _, s in ipairs(OPTION_SPECS) do
-        if s.key == key then return s end
-    end
-    return nil
+    return OPTION_SPEC_BY_KEY[key]
 end
 
 local function build_config_paths()
@@ -1217,12 +1335,6 @@ local function menu_step(menu)
         if not valid_option_value(spec, value) then return end
         if state.options[spec.key] ~= value then
             state.options[spec.key] = value
-            if spec.key == 'hud_map_center' and state.zoom_tier == 1 and state.world_half and state.world_half > 0 then
-                local mr = value and MAP_RADIUS_CENTER or MAP_RADIUS
-                state.scale = mr / state.world_half
-                state.zoom_to = state.scale
-                state.zoom_t = 1.0
-            end
             state.accum = SCAN_INTERVAL
             state.dirty = true
             if persist then
@@ -1343,7 +1455,7 @@ local function is_debug_enabled()
     return state.options ~= nil and state.options.debug_mode == true
 end
 
-local function write_scan_log(raw_hits)
+local function write_scan_log(raw_hits, sr, world)
     if not is_debug_enabled() or not SCAN_LOG_PATH or #raw_hits == 0 then return end
     local vis_sig = {}
     for i = 1, #raw_hits do
@@ -1356,7 +1468,7 @@ local function write_scan_log(raw_hits)
     state.last_log_sig = sig
     local f = io.open(SCAN_LOG_PATH, 'w')
     if not f then return end
-    local pl = player_info()
+    local pl = player_info(sr, world)
     local px, py = pl and pl.x or 0, pl and pl.y or 0
     local m = mission_meta_hub()
     local m_info = ''
@@ -1379,9 +1491,7 @@ local function write_scan_log(raw_hits)
         px, py, state.cursor_x or 0, state.cursor_y or 0, #raw_hits, m_info))
     for i = 1, #raw_hits do
         local h = raw_hits[i]
-        local extra = ''
-        if h.vis and h.vis ~= '' then extra = extra .. ' vis=[' .. h.vis .. ']' end
-        if h.anim and h.anim ~= '' then extra = extra .. ' anim=[' .. h.anim .. ']' end
+        local extra = (h.vis and h.vis ~= '') and (' vis=[' .. h.vis .. ']') or ''
         f:write(string.format('%-10s %-28s x=%7.1f y=%7.1f%s\n', h.kind, h.label, h.x, h.y, extra))
     end
     f:close()
@@ -1392,9 +1502,8 @@ end
 local STALKER_WEB_HASHES = {'da1a74183f3a6288', 'f48022eda756f0a5', 'fa977209d5cdb6bb', 'e80b9c315b36b3d9'}
 local STALKER_CORE_HASH = '20c0a84619a68f1d'
 -- Main-objective SSSD / Black Box dropoff slots:
--- 1) colony_relay within 30m of dropoff_01 is a Main Objective, not a LIDAR side objective.
+-- 1) colony_relay_crank within 30m of a dropoff slot is a Main Objective, not a LIDAR side objective.
 -- 2) SSSD/blackbox within 1m of any dropoff slot has already been inserted and should be hidden.
-local MAIN_DROPOFF_HASH = 'e6d3a961347be4e3'
 local DROPOFF_SLOT_HASHES = {
     'e6d3a961347be4e3', -- content/objectives/obj_common/dropoff/dropoff_01
     '6ef13a2eaca2f67a', -- content/objectives/obj_cyborgs/cyborg_dropoff/cyborg_dropoff_01
@@ -1405,8 +1514,8 @@ local DROPOFF_SLOT_HASHES = {
 local function collect_resource_xy(sr, world, hex_list)
     local pts = {}
     for _, hex in ipairs(hex_list) do
-        local ok_id, id64 = pcall(sr.IdString64.from_hex, hex)
-        if ok_id and id64 ~= nil then
+        local id64 = get_id64(sr, hex)
+        if id64 ~= nil then
             local ok_u, list = pcall(sr.World.units_by_resource, world, id64)
             if ok_u and type(list) == 'table' then
                 for _, u in pairs(list) do
@@ -1459,57 +1568,66 @@ local function scan_targets(sr, world)
 
     local has_large_bug = false
     local has_colony_relay = false
+    local cached_players = kind_enabled('objective') and collect_player_positions(sr, world) or nil
+    local has_unit_id = (type(sr.Unit.id) == 'function')
     for _, spec in ipairs(TARGETS) do
         local label, kind, hex = spec[1], spec[2], spec[3]
         if kind_enabled(kind) then
-            local ok_id, id64 = pcall(sr.IdString64.from_hex, hex)
-            if ok_id and id64 ~= nil then
+            local id64 = get_id64(sr, hex)
+            if id64 ~= nil then
                 local ok_u, list = pcall(sr.World.units_by_resource, world, id64)
                 if ok_u and type(list) == 'table' then
                     for _, u in pairs(list) do
                         local ok_a, alive = pcall(sr.Unit.alive, u)
                         if ok_a and alive then
-                            local x, y = unit_pos(sr, u, label)
-                            if x ~= nil and math.abs(x) < 1000.0 and math.abs(y) < 1000.0 and not is_unit_destroyed(sr, u, x, y, kind) then
-                                local vis, is_done = '', false
-                                if kind == 'objective' then
-                                    if is_objective_discovered(x, y) then
-                                        is_done = true
-                                    else
-                                        vis, is_done = inspect_unit_meshes(sr, u, label, x, y)
-                                    end
-                                elseif kind == 'outpost' and (DESTROYED_MESH_HASHES[label] ~= nil
-                                    or DESTROYED_ANIM_MIN_L0[label] ~= nil
-                                    or is_debug_enabled()) then
-                                    vis, is_done = inspect_unit_meshes(sr, u, label, x, y, false)
-                                elseif kind == 'blackbox' or kind == 'destroy' or kind == 'ammo' or kind == 'stim' or kind == 'grenade' then
-                                    vis, is_done = inspect_unit_meshes(sr, u, label, x, y, true)
+                            local x, y = unit_pos(sr, u, kind)
+                            if x ~= nil then
+                                local uid = nil
+                                if has_unit_id and kind ~= 'credit' and kind ~= 'medal' then
+                                    local ok_id, idv = pcall(sr.Unit.id, u)
+                                    if ok_id and type(idv) == 'number' and idv > 0 then uid = idv end
                                 end
-                                if not is_done then
-                                    raw_hits[#raw_hits + 1] = {label = label, kind = kind, x = x, y = y, vis = vis}
-                                    if kind == 'outpost' then
-                                        if label == 'bug_spawner_large_01' then has_large_bug = true end
-                                        raw_outposts[#raw_outposts + 1] = {x = x, y = y, kind = 'outpost', label = label}
-                                    elseif kind == 'objective' then
-                                        if label == 'colony_relay_lidar' or label == 'colony_relay_crank' then
-                                            has_colony_relay = true
+                                if not is_unit_destroyed(sr, u, x, y, kind, uid) then
+                                    local vis, is_done = '', false
+                                    if kind == 'objective' then
+                                        if is_objective_discovered(x, y, sr, world, cached_players) then
+                                            is_done = true
+                                        else
+                                            vis, is_done = inspect_unit_meshes(sr, u, label, x, y, false, uid)
                                         end
-                                        raw_objectives[#raw_objectives + 1] = {x = x, y = y, kind = 'objective', label = label}
-                                    elseif kind == 'destroy' then
-                                        raw_destroy[#raw_destroy + 1] = {x = x, y = y, kind = 'destroy', label = label}
-                                        if label == 'cy_uranium_silo' then
-                                            raw_silos[#raw_silos + 1] = {x = x, y = y}
+                                    elseif kind == 'outpost' and (DESTROYED_MESH_HASHES[label] ~= nil
+                                        or DESTROYED_ANIM_MIN_L0[label] ~= nil
+                                        or is_debug_enabled()) then
+                                        vis, is_done = inspect_unit_meshes(sr, u, label, x, y, false, uid)
+                                    elseif kind == 'blackbox' or kind == 'destroy' or kind == 'ammo' or kind == 'stim' or kind == 'grenade' then
+                                        vis, is_done = inspect_unit_meshes(sr, u, label, x, y, true, uid)
+                                    end
+                                    if not is_done then
+                                        raw_hits[#raw_hits + 1] = {label = label, kind = kind, x = x, y = y, vis = vis}
+                                        if kind == 'outpost' then
+                                            if label == 'bug_spawner_large_01' then has_large_bug = true end
+                                            raw_outposts[#raw_outposts + 1] = {x = x, y = y, kind = 'outpost', label = label}
+                                        elseif kind == 'objective' then
+                                            if label == 'colony_relay_crank' then
+                                                has_colony_relay = true
+                                            end
+                                            raw_objectives[#raw_objectives + 1] = {x = x, y = y, kind = 'objective', label = label}
+                                        elseif kind == 'destroy' then
+                                            raw_destroy[#raw_destroy + 1] = {x = x, y = y, kind = 'destroy', label = label}
+                                            if label == 'cy_uranium_silo' then
+                                                raw_silos[#raw_silos + 1] = {x = x, y = y}
+                                            end
+                                        elseif kind == 'blackbox' then
+                                            raw_blackboxes[#raw_blackboxes + 1] = {x = x, y = y, kind = 'blackbox', label = label}
+                                        elseif kind == 'ammo' then
+                                            raw_ammo[#raw_ammo + 1] = {x = x, y = y, kind = 'ammo', label = label}
+                                        elseif kind == 'stim' then
+                                            raw_stim[#raw_stim + 1] = {x = x, y = y, kind = 'stim', label = label}
+                                        elseif kind == 'grenade' then
+                                            raw_grenade[#raw_grenade + 1] = {x = x, y = y, kind = 'grenade', label = label}
+                                        else
+                                            markers[#markers + 1] = {x = x, y = y, kind = kind}
                                         end
-                                    elseif kind == 'blackbox' then
-                                        raw_blackboxes[#raw_blackboxes + 1] = {x = x, y = y, kind = 'blackbox', label = label}
-                                    elseif kind == 'ammo' then
-                                        raw_ammo[#raw_ammo + 1] = {x = x, y = y, kind = 'ammo', label = label}
-                                    elseif kind == 'stim' then
-                                        raw_stim[#raw_stim + 1] = {x = x, y = y, kind = 'stim', label = label}
-                                    elseif kind == 'grenade' then
-                                        raw_grenade[#raw_grenade + 1] = {x = x, y = y, kind = 'grenade', label = label}
-                                    else
-                                        markers[#markers + 1] = {x = x, y = y, kind = kind}
                                     end
                                 end
                             end
@@ -1530,7 +1648,7 @@ local function scan_targets(sr, world)
     if has_colony_relay and dropoffs and #dropoffs > 0 then
         local kept_obj = {}
         for _, p in ipairs(raw_objectives) do
-            if (p.label == 'colony_relay_lidar' or p.label == 'colony_relay_crank')
+            if p.label == 'colony_relay_crank'
                 and has_point_near(dropoffs, p.x, p.y, 900.0) then
                 -- Main objective upload relay; skip side-objective white square
             else
@@ -1569,7 +1687,7 @@ local function scan_targets(sr, world)
         end
     end
 
-    pcall(write_scan_log, raw_hits)
+    pcall(write_scan_log, raw_hits, sr, world)
 
     local cluster_r = (state.options and state.options.per_spawner == false) and 65.0 or OUTPOST_CLUSTER_RADIUS
     for _, cl in ipairs(cluster_points(raw_outposts, cluster_r)) do
@@ -1596,12 +1714,13 @@ local function scan_targets(sr, world)
     -- Self-correcting map-radius floor (ONLY for SOS joins with NO War Table exact_max_r):
     -- Never let coarse tier jumps override any continuous War Table measurement!
     if (not state.manual_size) and state.size_detected and (state.holo_exact_max_r == nil) and #markers > 0 then
-        local max_tr = 0
+        local max_tr2 = 0
         for i = 1, #markers do
             local mk = markers[i]
-            local r = math.sqrt(mk.x * mk.x + mk.y * mk.y)
-            if r > max_tr then max_tr = r end
+            local r2 = mk.x * mk.x + mk.y * mk.y
+            if r2 > max_tr2 then max_tr2 = r2 end
         end
+        local max_tr = math.sqrt(max_tr2)
         local need_half = state.world_half
         if max_tr > 350.0 and need_half < MAP_WORLD_HALF then need_half = MAP_WORLD_HALF
         elseif max_tr > 300.0 and need_half < MAP_333_HALF then need_half = MAP_333_HALF
@@ -1610,12 +1729,7 @@ local function scan_targets(sr, world)
         end
         if need_half > state.world_half then
             state.world_half = need_half
-            if state.zoom_tier == 1 then
-                local mr = (state.options and state.options.hud_map_center) and MAP_RADIUS_CENTER or MAP_RADIUS
-                state.scale = mr / state.world_half
-                state.zoom_to = state.scale
-                state.zoom_t = 1.0
-            end
+            sync_min_scale()
         end
     end
     state.dirty = true
@@ -1688,8 +1802,8 @@ local function is_mega_city_world(sr, world)
     -- with 1-2 small town blocks are never misclassified as 350m Mega-Cities.
     local hits = 0
     for _, hex in ipairs(CITY_SIGNATURE_HASHES) do
-        local ok_id, id64 = pcall(sr.IdString64.from_hex, hex)
-        if ok_id and id64 ~= nil then
+        local id64 = get_id64(sr, hex)
+        if id64 ~= nil then
             local ok_u, list = pcall(sr.World.units_by_resource, world, id64)
             if ok_u and type(list) == 'table' then
                 local n = 0
@@ -1737,8 +1851,8 @@ local function scan_ship_hologram(sr, world)
         or type(sr.Unit.num_scene_graph_items) ~= 'function' then
         return
     end
-    local ok_id, id64 = pcall(sr.IdString64.from_hex, SHIP_HOLO_ANCHOR_HASH)
-    if not ok_id or id64 == nil then return end
+    local id64 = get_id64(sr, SHIP_HOLO_ANCHOR_HASH)
+    if id64 == nil then return end
     local ok_a, anchors = pcall(sr.World.units_by_resource, world, id64)
     if not ok_a or type(anchors) ~= 'table' then return end
     local anchor_u, ax, ay, az = nil, nil, nil, nil
@@ -1791,33 +1905,39 @@ local function scan_ship_hologram(sr, world)
 
     local ok_wu, wunits = pcall(sr.World.units, world)
     if not ok_wu or type(wunits) ~= 'table' then return end
-    local has_res_name = (type(sr.Unit.resource_name) == 'function')
+    local U_alive = sr.Unit.alive
+    local U_nsgi = sr.Unit.num_scene_graph_items
+    local U_wpos = sr.Unit.world_position
+    local U_rname = sr.Unit.resource_name
+    local V3 = sr.Vector3
+    local has_res_name = (type(U_rname) == 'function')
     local rads = {}
     local by_res = {}
     local lim = math.min(#wunits, 12000)
     for i = 1, lim do
         local u = wunits[i]
         if u ~= anchor_u then
-            local ok_al, alive = pcall(sr.Unit.alive, u)
+            local ok_al, alive = pcall(U_alive, u)
             if ok_al and alive then
-                local ok_n, ncnt = pcall(sr.Unit.num_scene_graph_items, u)
+                local ok_n, ncnt = pcall(U_nsgi, u)
                 if ok_n and type(ncnt) == 'number' and ncnt >= 1 then
-                    local ok_p, p = pcall(sr.Unit.world_position, u, 1)
+                    local ok_p, p = pcall(U_wpos, u, 1)
                     if ok_p and p ~= nil then
-                        local x, y, z = v3_xyz(sr, p)
-                        if x ~= nil then
-                            local dz = z - az
+                        local ok_v, x, y, z = pcall(v3_xyz_raw, V3, p)
+                        if ok_v and type(x) == 'number' and type(y) == 'number' then
+                            local dz = (type(z) == 'number' and z or 0) - az
                             if math.abs(dz) < 0.25
                                 and not (math.abs(x) < 0.02 and math.abs(y - 15.50) < 0.02) then
                                 local dx, dy = x - ax, y - ay
-                                local r = math.sqrt(dx * dx + dy * dy)
-                                if r >= 0.05 and r <= 2.80 then
+                                local d2 = dx * dx + dy * dy
+                                if d2 >= 0.0025 and d2 <= 7.84 then
+                                    local r = math.sqrt(d2)
                                     rads[#rads + 1] = r
                                     -- Exact hologram prop filter: real hologram rocks/buildings sit flat
                                     -- on the disc (|dz| <= 0.12), while bridge/Hellpod/player clutter sits
                                     -- at |dz| >= 0.23 or cnt == 1.
                                     if has_res_name and math.abs(dz) <= 0.12 then
-                                        local ok_r, rn = pcall(sr.Unit.resource_name, u)
+                                        local ok_r, rn = pcall(U_rname, u)
                                         if ok_r and rn ~= nil then
                                             local rk = tostring(rn)
                                             local g = by_res[rk]
@@ -1908,14 +2028,8 @@ local function detect_map_size_from_world(sr, world)
         state.last_edge = math.floor((edge or 0) + 0.5)
         if type(half) == 'number' and half > 100 then
             state.world_half = half
-            local mr = (state.options and state.options.hud_map_center) and MAP_RADIUS_CENTER or MAP_RADIUS
-            local min_sc = mr / state.world_half
             -- Match native 0x18ab68c (maxss scale, min_sc): on 127m Eradicate maps min_sc=1.764 > 1.50 (T2)!
-            if state.zoom_tier == 1 or (state.scale or 0) < min_sc then
-                state.scale = (state.zoom_tier == 1) and min_sc or math.max(min_sc, state.scale or min_sc)
-                state.zoom_to = state.scale
-                state.zoom_t = 1.0
-            end
+            sync_min_scale()
             state.dirty = true
         end
     end
@@ -1948,28 +2062,27 @@ local function detect_map_size_from_world(sr, world)
         world_half_est, world_edge = MAP_CITY_HALF, 350
     end
 
-    if world_half_est == nil and sr.IdString64 and type(sr.IdString64.from_hex) == 'function'
-        and type(sr.World.units_by_resource) == 'function' then
-        local ok_id, id64 = pcall(sr.IdString64.from_hex, PLAYABLE_RULER_HASH)
-        if ok_id and id64 ~= nil then
+    if world_half_est == nil and type(sr.World.units_by_resource) == 'function' then
+        local id64 = get_id64(sr, PLAYABLE_RULER_HASH)
+        if id64 ~= nil then
             local ok_u, list = pcall(sr.World.units_by_resource, world, id64)
             if ok_u and type(list) == 'table' then
-                local cnt, max_r = 0, 0
+                local cnt, max_r2 = 0, 0
                 for _, u in pairs(list) do
                     local ok_a, alive = pcall(sr.Unit.alive, u)
                     if ok_a and alive then
                         local x, y = unit_pos(sr, u, 'ruler')
                         if x ~= nil then
-                            local r = math.sqrt(x * x + y * y)
-                            if r >= 1.0 and r < 460.0 then
+                            local r2 = x * x + y * y
+                            if r2 >= 1.0 and r2 < 211600.0 then
                                 cnt = cnt + 1
-                                if r > max_r then max_r = r end
+                                if r2 > max_r2 then max_r2 = r2 end
                             end
                         end
                     end
                 end
+                local max_r = math.sqrt(max_r2)
                 state.ruler_cnt = cnt
-                state.ruler_max_r = max_r
                 if cnt >= 5 then
                     -- Playable-area ruler props stop ~25-40m inside the map edge:
                     --   225m small  -> max_r < 215
@@ -1996,27 +2109,32 @@ local function detect_map_size_from_world(sr, world)
             local max_b = math.floor(460 / step_m) - 1
             local bins = {}
             for b = 0, max_b do bins[b] = 0 end
-            local gp6_max, gp6_cnt = 0, 0
+            local U_alive = sr.Unit.alive
+            local U_nsgi = sr.Unit.num_scene_graph_items
+            local U_wpos = sr.Unit.world_position
+            local V3 = sr.Vector3
+            local gp6_max2, gp6_cnt = 0, 0
             local lim = math.min(#wunits, 45000)
             for i = 1, lim do
                 local u = wunits[i]
-                local ok_a, alive = pcall(sr.Unit.alive, u)
+                local ok_a, alive = pcall(U_alive, u)
                 if ok_a and alive then
-                    local ok_n, cnt = pcall(sr.Unit.num_scene_graph_items, u)
+                    local ok_n, cnt = pcall(U_nsgi, u)
                     if ok_n and type(cnt) == 'number' and cnt >= 1 then
-                        local ok_p, p = pcall(sr.Unit.world_position, u, 1)
+                        local ok_p, p = pcall(U_wpos, u, 1)
                         if ok_p and p ~= nil then
-                            local x, y = v3_xyz(sr, p)
-                            if x ~= nil then
-                                local r = math.sqrt(x * x + y * y)
-                                if r >= 1.0 and r < 460.0 then
+                            local ok_v, x, y = pcall(v3_xyz_raw, V3, p)
+                            if ok_v and type(x) == 'number' and type(y) == 'number' then
+                                local r2 = x * x + y * y
+                                if r2 >= 1.0 and r2 < 211600.0 then
+                                    local r = math.sqrt(r2)
                                     local b = math.floor(r / step_m)
                                     if b >= 0 and b <= max_b then
                                         bins[b] = bins[b] + 1
                                     end
-                                    if cnt >= 6 and r >= 15.0 and r < 410.0 then
+                                    if cnt >= 6 and r2 >= 225.0 and r2 < 168100.0 then
                                         gp6_cnt = gp6_cnt + 1
-                                        if r > gp6_max then gp6_max = r end
+                                        if r2 > gp6_max2 then gp6_max2 = r2 end
                                     end
                                 end
                             end
@@ -2024,7 +2142,7 @@ local function detect_map_size_from_world(sr, world)
                     end
                 end
             end
-            state.gp6_max = gp6_max
+            state.gp6_max = math.sqrt(gp6_max2)
             state.gp6_cnt = gp6_cnt
             world_half_est, world_edge = classify_map_size_hist(bins, step_m)
         end
@@ -2057,17 +2175,6 @@ local function detect_map_size_from_world(sr, world)
     elseif holo_half ~= nil then
         apply_half(holo_half, holo_edge)
     end
-end
-
-local function current_map_radius()
-    if state.options and state.options.hud_map_center then
-        return MAP_RADIUS_CENTER
-    end
-    return MAP_RADIUS
-end
-
-local function current_cursor_disc_radius()
-    return current_map_radius() - 24.0
 end
 
 local function compute_minimap_geometry(sw, sh)
@@ -2157,10 +2264,7 @@ local function sync_game_hud_settings_once(sr)
             end
         end
     end
-    if state.zoom_tier == 1 and state.world_half and state.world_half > 0 then
-        state.scale = current_map_radius() / state.world_half
-        state.zoom_to = state.scale
-    end
+    sync_min_scale()
     state.dirty = true
 end
 
@@ -2190,10 +2294,11 @@ local function clamp_cursor_world(nx, ny, sc, world_half)
     local ccy = clamp(ny, -max_c, max_c)
     local r_disc = current_cursor_disc_radius() / sc
     local ox, oy = nx - ccx, ny - ccy
-    local orad = math.sqrt(ox * ox + oy * oy)
-    if orad > r_disc and orad > 0.001 then
-        ox = ox * (r_disc / orad)
-        oy = oy * (r_disc / orad)
+    local orad2 = ox * ox + oy * oy
+    if orad2 > r_disc * r_disc and orad2 > 1e-6 then
+        local inv = r_disc / math.sqrt(orad2)
+        ox = ox * inv
+        oy = oy * inv
     end
     return ccx + ox, ccy + oy
 end
@@ -2217,11 +2322,12 @@ local function step_follow_player_clamp(px_world, py_world)
     end
     local dx = ux_r - cx_r
     local dy = uy_r - cy_r
-    local dist = math.sqrt(dx * dx + dy * dy)
+    local d2 = dx * dx + dy * dy
     local r_disc = current_cursor_disc_radius() / sc
-    if dist > r_disc and dist > 0.001 then
-        ux_r = cx_r + dx * (r_disc / dist)
-        uy_r = cy_r + dy * (r_disc / dist)
+    if d2 > r_disc * r_disc and d2 > 1e-6 then
+        local inv = r_disc / math.sqrt(d2)
+        ux_r = cx_r + dx * inv
+        uy_r = cy_r + dy * inv
     end
     local max_c = math.max(0, state.world_half - current_map_radius() / sc)
     cx_r = clamp(px_world + cx_r, -max_c, max_c) - px_world
@@ -2295,10 +2401,12 @@ local PAD_BIND_ALIASES = {
     R3                = { 'right_thumb', 'r3' },
 }
 
+local PAD_NAMES = { 'Pad1', 'Pad2', 'Pad3', 'Pad4' }
+
 local function active_pad(sr)
     if type(sr) ~= 'table' then return nil end
-    for _, pname in ipairs({ 'Pad1', 'Pad2', 'Pad3', 'Pad4' }) do
-        local P = sr[pname]
+    for i = 1, #PAD_NAMES do
+        local P = sr[PAD_NAMES[i]]
         if type(P) == 'table' and type(P.button) == 'function' then
             if type(P.active) ~= 'function' then
                 return P
@@ -2331,7 +2439,6 @@ local function ensure_pad_indices(P)
         d_right  = pad_resolve_btn(P, { 'd_right', 'right' }),
         zoom_in  = pad_resolve_btn(P, { 'right_shoulder', 'r1' }),
         zoom_out = pad_resolve_btn(P, { 'left_shoulder', 'l1' }),
-        back     = pad_resolve_btn(P, { 'back', 'touch', 'touchpad', 'view', 'select' }),
         start    = pad_resolve_btn(P, { 'start', 'options', 'menu' }),
         cancel   = pad_resolve_btn(P, { 'b', 'circle' }),
     }
@@ -2520,15 +2627,14 @@ local function resolve_map_binds(sr)
         }
     end
     state.map_binds = resolved
-    state.map_bind_label = (resolved[1] and resolved[1].label) or 'TAB'
 end
 
-local function poll_vehicle_map_binds(sr)
+local function poll_vehicle_map_binds(sr, pad)
     local binds = state.map_binds
     if type(binds) ~= 'table' or #binds == 0 then return end
     local K = sr and sr.Keyboard
     local M = sr and sr.Mouse
-    local P = active_pad(sr)
+    local P = (pad ~= nil) and pad or active_pad(sr)
     local hold_changed = false
     local hold_val = false
     local edge_pressed = false
@@ -2623,14 +2729,14 @@ local function init_inputs(sr)
     pcall(resolve_map_binds, sr)
 end
 
-local function update_esc_menu_state(sr, wrist_open)
+local function update_esc_menu_state(sr, wrist_open, pad)
     local K = sr and sr.Keyboard
     local menu_toggle = false
     if state.key_esc and type(K) == 'table' and type(K.pressed) == 'function' then
         local ok, p = pcall(K.pressed, state.key_esc)
         if ok and p then menu_toggle = true end
     end
-    local P = active_pad(sr)
+    local P = (pad ~= nil) and pad or active_pad(sr)
     local pidx = P and ensure_pad_indices(P) or nil
     local pad_start = (P and pidx) and pad_btn_pressed(P, pidx.start, 'start') or false
     local pad_cancel = (P and pidx) and pad_btn_pressed(P, pidx.cancel, 'cancel') or false
@@ -2751,11 +2857,11 @@ local function dump_nearby_units(sr, world, px, py)
         else
             f:write('  [CAM_FALLBACK] no match\n')
         end
-        local ok_id, pid64 = pcall(sr.IdString64.from_hex, PLAYER_HASH)
-        if ok_id and pid64 ~= nil then
+        local pid64 = get_id64(sr, PLAYER_HASH)
+        if pid64 ~= nil then
             local ok_ul, plist = pcall(sr.World.units_by_resource, world, pid64)
             if ok_ul and type(plist) == 'table' then
-                local pl_now = player_info()
+                local pl_now = player_info(sr, world)
                 for _, pu in pairs(plist) do
                     local ok_al, alive = pcall(sr.Unit.alive, pu)
                     if ok_al and alive then
@@ -2793,6 +2899,7 @@ local function dump_nearby_units(sr, world, px, py)
     f:close()
 end
 
+-- Kept for offline unit test verification of steady-state pan gain formula.
 local function effective_pan_gain(sc)
     -- Steady-state exact engine gain at pan_speed = 500: (500 / 100) * mouse_sens * map_sens / sc
     local ms = ((state.options and tonumber(state.options.mouse_sens)) or 50) / 100.0
@@ -2842,12 +2949,12 @@ local function step_global_mouse_ema(sr, step)
     return update_mouse_ema(raw_dx, raw_dy, step)
 end
 
-local function poll_map_inputs(sr, px_world, py_world, step, sm_vx, sm_vy)
+local function poll_map_inputs(sr, px_world, py_world, step, sm_vx, sm_vy, pad)
     step = step or 0.016
     init_inputs(sr)
     local changed = false
     local M = sr and sr.Mouse
-    local P = active_pad(sr)
+    local P = (pad ~= nil) and pad or active_pad(sr)
     local pidx = P and ensure_pad_indices(P) or nil
 
     -- 1. Zoom (Mouse wheel OR Gamepad RB/R1 zoom in, LB/L1 zoom out)
@@ -2948,9 +3055,10 @@ local function poll_map_inputs(sr, px_world, py_world, step, sm_vx, sm_vy)
             if ok and p then
                 state.manual_size = true
                 state.world_half = clamp(state.world_half - 5.0, 120.0, 450.0)
-                if state.zoom_tier == 1 then
-                    state.scale = target_scale_for_tier(1)
-                    state.zoom_to = state.scale
+                local target_sc = target_scale_for_tier(state.zoom_tier)
+                if state.zoom_tier == 1 or state.scale ~= target_sc then
+                    state.scale = target_sc
+                    state.zoom_to = target_sc
                     state.zoom_t = 1.0
                 end
                 changed = true
@@ -2961,9 +3069,10 @@ local function poll_map_inputs(sr, px_world, py_world, step, sm_vx, sm_vy)
             if ok and p then
                 state.manual_size = true
                 state.world_half = clamp(state.world_half + 5.0, 120.0, 450.0)
-                if state.zoom_tier == 1 then
-                    state.scale = target_scale_for_tier(1)
-                    state.zoom_to = state.scale
+                local target_sc = target_scale_for_tier(state.zoom_tier)
+                if state.zoom_tier == 1 or state.scale ~= target_sc then
+                    state.scale = target_sc
+                    state.zoom_to = target_sc
                     state.zoom_t = 1.0
                 end
                 changed = true
@@ -2990,32 +3099,46 @@ local function poll_map_inputs(sr, px_world, py_world, step, sm_vx, sm_vy)
     if changed then state.dirty = true end
 end
 
+local AMMO_OFFSETS = {-3.6, 0.0, 3.6}
+local RING_MEDAL_OUT = {segments = 16, ring = 3.8}
+local RING_MEDAL_IN = {segments = 16, ring = 2.0}
+local RING_DESTROY_OUT = {segments = 20, ring = 3.6}
+local RING_DESTROY_IN = {segments = 20, ring = 1.9}
+local CIRC_GRENADE = {segments = 14}
+local DEBUG_CURSOR_COL = {0, 229, 255, 255}
+local DEBUG_TEXT_OPTS = {size = 13, color = {180, 235, 255, 220}}
+local DEBUG_PERF_TEXT_OPTS = {size = 12, color = {255, 230, 140, 220}}
+
 local function draw_polygon(c, cx, cy, r, sides, angle_offset, width, color)
-    local pts = {}
-    for i = 0, sides - 1 do
-        local a = angle_offset + (i / sides) * math.pi * 2
-        pts[#pts + 1] = {cx + math.cos(a) * r, cy + math.sin(a) * r}
+    local step_a = (math.pi * 2) / sides
+    local x0 = cx + math.cos(angle_offset) * r
+    local y0 = cy + math.sin(angle_offset) * r
+    local px, py = x0, y0
+    for i = 1, sides - 1 do
+        local a = angle_offset + i * step_a
+        local nx = cx + math.cos(a) * r
+        local ny = cy + math.sin(a) * r
+        c:line(px, py, nx, ny, width, color)
+        px, py = nx, ny
     end
-    for i = 1, sides do
-        local a = pts[i]
-        local b = pts[(i % sides) + 1]
-        c:line(a[1], a[2], b[1], b[2], width, color)
-    end
+    c:line(px, py, x0, y0, width, color)
 end
 
 local function draw_star(c, cx, cy, r_out, r_in, points, angle_offset, width, color)
     local total = points * 2
-    local pts = {}
-    for i = 0, total - 1 do
-        local a = angle_offset + (i / total) * math.pi * 2
+    local step_a = (math.pi * 2) / total
+    local x0 = cx + math.cos(angle_offset) * r_out
+    local y0 = cy + math.sin(angle_offset) * r_out
+    local px, py = x0, y0
+    for i = 1, total - 1 do
+        local a = angle_offset + i * step_a
         local r = (i % 2 == 0) and r_out or r_in
-        pts[#pts + 1] = {cx + math.cos(a) * r, cy + math.sin(a) * r}
+        local nx = cx + math.cos(a) * r
+        local ny = cy + math.sin(a) * r
+        c:line(px, py, nx, ny, width, color)
+        px, py = nx, ny
     end
-    for i = 1, total do
-        local a = pts[i]
-        local b = pts[(i % total) + 1]
-        c:line(a[1], a[2], b[1], b[2], width, color)
-    end
+    c:line(px, py, x0, y0, width, color)
 end
 
 local function draw_marker(c, px, py, kind)
@@ -3040,29 +3163,31 @@ local function draw_marker(c, px, py, kind)
         draw_polygon(c, px, py, 10, 3, -math.pi / 2, 4.4, out)
         draw_polygon(c, px, py, 10, 3, -math.pi / 2, 2.5, col)
     elseif kind == 'medal' then
-        c:circle(px, py, 8, out, {segments = 16, ring = 3.8})
-        c:circle(px, py, 8, col, {segments = 16, ring = 2.0})
+        c:circle(px, py, 8, out, RING_MEDAL_OUT)
+        c:circle(px, py, 8, col, RING_MEDAL_IN)
     elseif kind == 'blackbox' then
         draw_polygon(c, px, py, 10, 4, 0, 4, out)
         draw_polygon(c, px, py, 10, 4, 0, 2.2, col)
     elseif kind == 'destroy' then
         -- Red scope crosshair: circle + 4 outer reticle ticks (open center for map clarity)
-        c:circle(px, py, 8.2, out, {segments = 20, ring = 3.6})
+        c:circle(px, py, 8.2, out, RING_DESTROY_OUT)
         c:line(px - 11.5, py, px - 4.2, py, 3.4, out)
         c:line(px + 4.2, py, px + 11.5, py, 3.4, out)
         c:line(px, py - 11.5, px, py - 4.2, 3.4, out)
         c:line(px, py + 4.2, px, py + 11.5, 3.4, out)
-        c:circle(px, py, 8.2, col, {segments = 20, ring = 1.9})
+        c:circle(px, py, 8.2, col, RING_DESTROY_IN)
         c:line(px - 11.0, py, px - 4.5, py, 1.8, col)
         c:line(px + 4.5, py, px + 11.0, py, 1.8, col)
         c:line(px, py - 11.0, px, py - 4.5, 1.8, col)
         c:line(px, py + 4.5, px, py + 11.0, 1.8, col)
     elseif kind == 'ammo' then
         -- Three parallel vertical bullets (|||) matching the native ammo crate emblem
-        for _, ox in ipairs({-3.6, 0.0, 3.6}) do
+        for i = 1, #AMMO_OFFSETS do
+            local ox = AMMO_OFFSETS[i]
             c:line(px + ox, py - 4.8, px + ox, py + 4.8, 3.4, out)
         end
-        for _, ox in ipairs({-3.6, 0.0, 3.6}) do
+        for i = 1, #AMMO_OFFSETS do
+            local ox = AMMO_OFFSETS[i]
             c:line(px + ox, py - 3.8, px + ox, py + 3.8, 1.8, col)
         end
     elseif kind == 'stim' then
@@ -3073,10 +3198,10 @@ local function draw_marker(c, px, py, kind)
         c:line(px, py - 4.5, px, py + 4.5, 2.0, col)
     elseif kind == 'grenade' then
         -- Compact grenade silhouette: round body + short fuse neck & T-cap
-        c:circle(px, py + 1.2, 4.4, out, {segments = 14})
+        c:circle(px, py + 1.2, 4.4, out, CIRC_GRENADE)
         c:line(px, py - 2.2, px, py - 4.0, 3.6, out)
         c:line(px - 2.6, py - 3.9, px + 3.0, py - 3.9, 3.0, out)
-        c:circle(px, py + 1.2, 3.3, col, {segments = 14})
+        c:circle(px, py + 1.2, 3.3, col, CIRC_GRENADE)
         c:line(px, py - 2.0, px, py - 3.7, 2.0, col)
         c:line(px - 1.9, py - 3.9, px + 2.3, py - 3.9, 1.5, col)
     elseif kind == 'player' then
@@ -3118,13 +3243,204 @@ local function hud_warp(x, y, sw, sh, curve_pct)
     return x, half_h + (y - half_h) * factor
 end
 
+local function draw_overlay_inner(c, px_world, py_world, sw, sh, cx, cy, r, r2, cx_w, cy_w, sc, sc_draw, curve_pct)
+    c:begin()
+    local markers = state.markers
+    for i = 1, #markers do
+        local m = markers[i]
+        local sx = cx + (m.x - cx_w) * sc_draw
+        local sy = cy - (m.y - cy_w) * sc_draw
+        local dx, dy = sx - cx, sy - cy
+        if dx * dx + dy * dy <= r2 then
+            local wx, wy = hud_warp(sx, sy, sw, sh, curve_pct)
+            draw_marker(c, wx, wy, m.kind)
+        end
+    end
+    if is_debug_enabled() then
+        if px_world ~= nil and py_world ~= nil then
+            local sx = cx + (px_world - cx_w) * sc_draw
+            local sy = cy - (py_world - cy_w) * sc_draw
+            local dx, dy = sx - cx, sy - cy
+            if dx * dx + dy * dy <= r2 then
+                local wx, wy = hud_warp(sx, sy, sw, sh, curve_pct)
+                draw_marker(c, wx, wy, 'player')
+            end
+        end
+        if state.pan_active then
+            local csx = cx + (state.cursor_x - cx_w) * sc_draw
+            local csy = cy - (state.cursor_y - cy_w) * sc_draw
+            local cdx, cdy = csx - cx, csy - cy
+            if cdx * cdx + cdy * cdy <= r2 then
+                local wx, wy = hud_warp(csx, csy, sw, sh, curve_pct)
+                draw_polygon(c, wx, wy, 10, 4, 0, 2.0, DEBUG_CURSOR_COL)
+                c:line(wx - 6, wy, wx + 6, wy, 1.5, DEBUG_CURSOR_COL)
+                c:line(wx, wy - 6, wx, wy + 6, 1.5, DEBUG_CURSOR_COL)
+            end
+        end
+        local d_str = ''
+        if state.pan_active and px_world ~= nil and py_world ~= nil then
+            d_str = string.format(' d=(%+.0f,%+.0f)', state.cursor_x - px_world, state.cursor_y - py_world)
+        end
+        local ms = (state.options and tonumber(state.options.mouse_sens)) or 50
+        local hc = (state.options and tonumber(state.options.hud_curve)) or 0
+        local h_str = state.holo_est_half and string.format('%.0f', state.holo_est_half) or '-'
+        local w_str = state.world_est_half and string.format('%.0f', state.world_est_half) or '-'
+        local info = string.format('%.0fm(H:%s/W:%s e%d) T%d(%.2f) s%d c%d%s',
+            state.world_half, h_str, w_str, state.last_edge or 0, state.zoom_tier, sc, ms, hc, d_str)
+        c:text(info, cx - 135, cy + r + 8, DEBUG_TEXT_OPTS)
+        if state.perf_hud_line and state.perf_hud_line ~= '' then
+            c:text(state.perf_hud_line, cx - 135, cy + r + 23, DEBUG_PERF_TEXT_OPTS)
+        end
+    end
+    c:finish()
+end
+
+-- Lightweight debug-mode performance profiler (zero overhead when debug_mode is OFF).
+local PERF_WINDOW_SEC = 5.0
+
+local function perf_clock()
+    if type(os) == 'table' and type(os.clock) == 'function' then
+        local ok, t = pcall(os.clock)
+        if ok and type(t) == 'number' then return t end
+    end
+    return nil
+end
+
+local function perf_gc_kb()
+    if type(collectgarbage) == 'function' then
+        local ok, kb = pcall(collectgarbage, 'count')
+        if ok and type(kb) == 'number' then return kb end
+    end
+    return nil
+end
+
+local function perf_new_bucket()
+    return {
+        dt_sum = 0, frames = 0,
+        upd_ms = 0, upd_max = 0, alloc_kb = 0,
+        scan_ms = 0, scan_max = 0, scan_cnt = 0,
+        draw_ms = 0, draw_max = 0, draw_cnt = 0,
+        holo_ms = 0, holo_max = 0, holo_cnt = 0,
+        size_ms = 0, size_cnt = 0,
+    }
+end
+
+local function perf_reset_all()
+    state.perf_win = perf_new_bucket()
+    state.perf_tot = perf_new_bucket()
+    state.perf_hud_line = ''
+end
+
+local function perf_add(b, field_ms, field_max, field_cnt, ms)
+    if not b then return end
+    b[field_ms] = b[field_ms] + ms
+    if ms > b[field_max] then b[field_max] = ms end
+    if field_cnt then b[field_cnt] = b[field_cnt] + 1 end
+end
+
+local function perf_record_span(kind, t0)
+    if t0 == nil then return end
+    local t1 = perf_clock()
+    if t1 == nil then return end
+    local ms = (t1 - t0) * 1000.0
+    if ms < 0 then ms = 0 end
+    local w, tot = state.perf_win, state.perf_tot
+    if kind == 'scan' then
+        perf_add(w, 'scan_ms', 'scan_max', 'scan_cnt', ms)
+        perf_add(tot, 'scan_ms', 'scan_max', 'scan_cnt', ms)
+    elseif kind == 'draw' then
+        perf_add(w, 'draw_ms', 'draw_max', 'draw_cnt', ms)
+        perf_add(tot, 'draw_ms', 'draw_max', 'draw_cnt', ms)
+    elseif kind == 'holo' then
+        perf_add(w, 'holo_ms', 'holo_max', 'holo_cnt', ms)
+        perf_add(tot, 'holo_ms', 'holo_max', 'holo_cnt', ms)
+    elseif kind == 'size' then
+        if w then w.size_ms = ms; w.size_cnt = w.size_cnt + 1 end
+        if tot then tot.size_ms = ms; tot.size_cnt = tot.size_cnt + 1 end
+    end
+end
+
+local function perf_format_line(tag, b, is_mission)
+    local f = (b.frames > 0) and b.frames or 1
+    local dur = (b.dt_sum > 0.001) and b.dt_sum or 1.0
+    local u_avg = b.upd_ms / f
+    local kb_f = b.alloc_kb / f
+    local kb_s = b.alloc_kb / dur
+    local sc_avg = (b.scan_cnt > 0) and (b.scan_ms / b.scan_cnt) or 0
+    local dr_avg = (b.draw_cnt > 0) and (b.draw_ms / b.draw_cnt) or 0
+    local dr_hz = b.draw_cnt / dur
+    local ho_avg = (b.holo_cnt > 0) and (b.holo_ms / b.holo_cnt) or 0
+    return string.format(
+        '%s | v=%s %s | frames=%d (%.1fs) | upd=%.3f/%.2fms alloc=%.2fKB/f(%.0fKB/s) | scan=%.2f/%.2fms(n=%d) | draw=%.2f/%.2fms(%.1fHz,n=%d) | size=%.2fms | holo=%.2f/%.2fms(n=%d) | mk=%d',
+        tag, VERSION, is_mission and 'MISSION' or 'SHIP',
+        b.frames, b.dt_sum,
+        u_avg, b.upd_max, kb_f, kb_s,
+        sc_avg, b.scan_max, b.scan_cnt,
+        dr_avg, b.draw_max, dr_hz, b.draw_cnt,
+        b.size_ms,
+        ho_avg, b.holo_max, b.holo_cnt,
+        #(state.markers or {})
+    )
+end
+
+local function perf_flush(tag, b, is_mission)
+    if not b or b.frames <= 0 then return end
+    local f = b.frames
+    local dur = (b.dt_sum > 0.001) and b.dt_sum or 1.0
+    local sc_avg = (b.scan_cnt > 0) and (b.scan_ms / b.scan_cnt) or 0
+    local dr_avg = (b.draw_cnt > 0) and (b.draw_ms / b.draw_cnt) or 0
+    state.perf_hud_line = string.format(
+        'perf %s | u:%.2f/%.1fms +%.1fKB/f | sc:%.2f dr:%.2f(%.0fHz) sz:%.1f',
+        VERSION, b.upd_ms / f, b.upd_max, b.alloc_kb / f, sc_avg, dr_avg, b.draw_cnt / dur, b.size_ms
+    )
+    if PERF_LOG_PATH and type(io) == 'table' and type(io.open) == 'function' then
+        local ok_f, fh = pcall(io.open, PERF_LOG_PATH, 'a')
+        if ok_f and fh then
+            local ts = (type(os) == 'table' and type(os.date) == 'function') and os.date('%H:%M:%S') or '00:00:00'
+            fh:write(ts .. ' | ' .. perf_format_line(tag, b, is_mission) .. '\n')
+            fh:close()
+        end
+    end
+end
+
+local function perf_finish_frame(t0, kb0, dt_step, is_mission)
+    if t0 == nil then return end
+    local t1 = perf_clock()
+    if t1 == nil then return end
+    local ms = (t1 - t0) * 1000.0
+    if ms < 0 then ms = 0 end
+    local dkb = 0
+    if kb0 ~= nil then
+        local kb1 = perf_gc_kb()
+        if kb1 ~= nil and kb1 > kb0 then dkb = kb1 - kb0 end
+    end
+    local w = state.perf_win
+    local tot = state.perf_tot
+    if not w or not tot then perf_reset_all(); w, tot = state.perf_win, state.perf_tot end
+    w.frames = w.frames + 1
+    w.dt_sum = w.dt_sum + dt_step
+    w.upd_ms = w.upd_ms + ms
+    if ms > w.upd_max then w.upd_max = ms end
+    w.alloc_kb = w.alloc_kb + dkb
+    tot.frames = tot.frames + 1
+    tot.dt_sum = tot.dt_sum + dt_step
+    tot.upd_ms = tot.upd_ms + ms
+    if ms > tot.upd_max then tot.upd_max = ms end
+    tot.alloc_kb = tot.alloc_kb + dkb
+    if w.dt_sum >= PERF_WINDOW_SEC then
+        pcall(perf_flush, 'WIN', w, is_mission)
+        state.perf_win = perf_new_bucket()
+        state.perf_win.size_ms = tot.size_ms
+    end
+end
+
 local function draw_overlay(px_world, py_world)
     local c = ensure_canvas()
     if not c then return end
 
     local sw, sh = 1920, 1080
     if type(c.screen) == 'function' then
-        local ok_s, scr = pcall(function() return c:screen() end)
+        local ok_s, scr = pcall(c.screen, c)
         if ok_s and type(scr) == 'table' then
             if type(scr.w) == 'number' and scr.w > 0 then sw = scr.w end
             if type(scr.h) == 'number' and scr.h > 0 then sh = scr.h end
@@ -3137,56 +3453,13 @@ local function draw_overlay(px_world, py_world)
     local sc_draw = sc * k
     local curve_pct = (state.options and tonumber(state.options.hud_curve)) or 0
 
-    pcall(function()
-        c:begin()
-        for _, m in ipairs(state.markers) do
-            local sx = cx + (m.x - cx_w) * sc_draw
-            local sy = cy - (m.y - cy_w) * sc_draw
-            local dx, dy = sx - cx, sy - cy
-            if dx * dx + dy * dy <= r2 then
-                local wx, wy = hud_warp(sx, sy, sw, sh, curve_pct)
-                draw_marker(c, wx, wy, m.kind)
-            end
-        end
-        if is_debug_enabled() then
-            if px_world ~= nil and py_world ~= nil then
-                local sx = cx + (px_world - cx_w) * sc_draw
-                local sy = cy - (py_world - cy_w) * sc_draw
-                local dx, dy = sx - cx, sy - cy
-                if dx * dx + dy * dy <= r2 then
-                    local wx, wy = hud_warp(sx, sy, sw, sh, curve_pct)
-                    draw_marker(c, wx, wy, 'player')
-                end
-            end
-            if state.pan_active then
-                local csx = cx + (state.cursor_x - cx_w) * sc_draw
-                local csy = cy - (state.cursor_y - cy_w) * sc_draw
-                local cdx, cdy = csx - cx, csy - cy
-                if cdx * cdx + cdy * cdy <= r2 then
-                    local wx, wy = hud_warp(csx, csy, sw, sh, curve_pct)
-                    local ccol = {0, 229, 255, 255}
-                    draw_polygon(c, wx, wy, 10, 4, 0, 2.0, ccol)
-                    c:line(wx - 6, wy, wx + 6, wy, 1.5, ccol)
-                    c:line(wx, wy - 6, wx, wy + 6, 1.5, ccol)
-                end
-            end
-            local d_str = ''
-            if state.pan_active and px_world ~= nil and py_world ~= nil then
-                d_str = string.format(' d=(%+.0f,%+.0f)', state.cursor_x - px_world, state.cursor_y - py_world)
-            end
-            local ms = (state.options and tonumber(state.options.mouse_sens)) or 50
-            local hc = (state.options and tonumber(state.options.hud_curve)) or 0
-            local h_str = state.holo_est_half and string.format('%.0f', state.holo_est_half) or '-'
-            local w_str = state.world_est_half and string.format('%.0f', state.world_est_half) or '-'
-            local info = string.format('%.0fm(H:%s/W:%s e%d) T%d(%.2f) s%d c%d%s',
-                state.world_half, h_str, w_str, state.last_edge or 0, state.zoom_tier, sc, ms, hc, d_str)
-            c:text(info, cx - 135, cy + r + 8, {size = 13, color = {180, 235, 255, 220}})
-        end
-        c:finish()
-    end)
+    pcall(draw_overlay_inner, c, px_world, py_world, sw, sh, cx, cy, r, r2, cx_w, cy_w, sc, sc_draw, curve_pct)
 end
 
 local function cleanup()
+    if is_debug_enabled() and state.perf_tot and state.perf_tot.frames > 0 then
+        pcall(perf_flush, 'SUMMARY_EXIT', state.perf_tot, state.in_mission)
+    end
     if state.config_dirty then
         pcall(save_options_to_disk)
     end
@@ -3230,6 +3503,40 @@ local mod = {
     _state = state,
 }
 
+local function reset_mission_state()
+    state.accum = SCAN_INTERVAL
+    state.size_detected = false
+    state.mission_time = 0
+    state.manual_size = false
+    state.world_half = MAP_WORLD_HALF
+    state.last_edge = 0
+    state.holo_est_half = nil
+    state.world_est_half = nil
+    -- Vanilla resets minimap zoom to Medium (tier 2 = 1.5) on every new mission
+    state.zoom_tier = 2
+    state.scale = ZOOM_SCALES[2]
+    state.zoom_from = ZOOM_SCALES[2]
+    state.zoom_to = ZOOM_SCALES[2]
+    state.zoom_t = 1.0
+    state.pan_active = false
+    state.pan_speed = 0
+    state.cursor_x, state.cursor_y = 0, 0
+    state.cursor_target_x, state.cursor_target_y = 0, 0
+    state.center_rel_x, state.center_rel_y = 0, 0
+    state.cur_rel_x, state.cur_rel_y = 0, 0
+    state.last_open_px, state.last_open_py = nil, nil
+    state.rmb_was_down = false
+    state.local_player_unit = nil
+    state.markers = {}
+    state.destroyed_units = {}
+    state.destroyed_spots = {}
+    state.silo_spots = {}
+    state.discovered_objs = {}
+    state.initial_obj_meshes = {}
+    state.last_log_sig = ''
+    state.dirty = true
+end
+
 function mod.on_enable()
     state.enabled = true
     state.frame = 0
@@ -3240,47 +3547,29 @@ function mod.on_enable()
     end
     state.options_menu = nil
     state.option_links = {}
-    state.accum = SCAN_INTERVAL
     state.map_open = false
-    state.world_half = MAP_WORLD_HALF
-    state.preset_idx = 1
-    state.manual_size = false
-    state.size_detected = false
-    state.mission_time = 0
-    state.max_extent = 0
-    state.zoom_tier = 2
-    state.scale = ZOOM_SCALES[2]
-    state.zoom_from = state.scale
-    state.zoom_to = state.scale
-    state.zoom_t = 1.0
-    state.pan_active = false
-    state.cursor_x, state.cursor_y = 0, 0
-    state.cursor_target_x, state.cursor_target_y = 0, 0
-    state.center_rel_x, state.center_rel_y = 0, 0
-    state.cur_rel_x, state.cur_rel_y = 0, 0
-    state.last_open_px, state.last_open_py = nil, nil
-    state.rmb_was_down = false
-    state.markers = {}
-    state.destroyed_units = {}
-    state.destroyed_spots = {}
-    state.silo_spots = {}
-    state.discovered_objs = {}
-    state.initial_obj_meshes = {}
-    state.dirty = true
+    state.in_mission = false
+    state.mission_mode = nil
     state.gui_failed = false
     state.mouse_inited = false
+    reset_mission_state()
+    perf_reset_all()
     subscribe_hub()
 end
 
 function mod.on_update(ctx, dt)
     if not state.enabled then return end
+    local prof_on = is_debug_enabled()
+    local prof_t0 = prof_on and perf_clock() or nil
+    local prof_kb0 = prof_on and perf_gc_kb() or nil
+    local prof_dt = (type(dt) == 'number' and dt > 0 and dt < 1) and dt or 0.016
     state.frame = state.frame + 1
     if state.frame == 1 or state.frame % 30 == 0 then
         pcall(menu_step, rawget(_G, 'ModOptionsMenu'))
     end
     local sr = rawget(_G, 'stingray') or rawget(_G, 's3d')
     if type(sr) ~= 'table' or type(sr.Application) ~= 'table' or type(sr.World) ~= 'table' then return end
-    if not state.game_hud_synced then
+    if (not state.game_hud_synced) and (state.frame == 1 or state.frame % 30 == 0) then
         pcall(sync_game_hud_settings_once, sr)
     end
     local ok_w, world = pcall(sr.Application.main_world)
@@ -3293,6 +3582,13 @@ function mod.on_update(ctx, dt)
             clear_overlay()
         end
         if state.in_mission then
+            if prof_on and state.perf_tot and state.perf_tot.frames > 0 then
+                pcall(perf_flush, 'SUMMARY_MISSION', state.perf_tot, true)
+                perf_reset_all()
+            end
+            state.mission_mode = nil
+            state.markers = {}
+            state.silo_spots = {}
             state.holo_norm_r = nil
             state.holo_exact_max_r = nil
             state.holo_cnt = 0
@@ -3310,50 +3606,40 @@ function mod.on_update(ctx, dt)
         state.size_detected = false
         state.mission_time = 0
         local ship_step = (type(dt) == 'number' and dt > 0 and dt < 1) and dt or 0.016
-        local holo_interval = (state.holo_norm_r == nil or state.holo_zoomed) and 0.10 or 1.0
+        local holo_interval = (state.holo_norm_r == nil) and 0.10 or (state.holo_zoomed and 0.50 or 1.0)
         state.holo_accum = (state.holo_accum or 0) + ship_step
         if state.holo_accum >= holo_interval then
             state.holo_accum = 0
+            local ht0 = prof_on and perf_clock() or nil
             pcall(scan_ship_hologram, sr, world)
+            if prof_on then perf_record_span('holo', ht0) end
         end
+        if prof_on then perf_finish_frame(prof_t0, prof_kb0, prof_dt, false) end
         return
     end
     if not state.in_mission then
+        if prof_on and state.perf_tot and state.perf_tot.frames > 0 then
+            pcall(perf_flush, 'SUMMARY_SHIP', state.perf_tot, false)
+            perf_reset_all()
+        end
         state.in_mission = true
-        state.size_detected = false
-        state.mission_time = 0
-        state.manual_size = false
-        state.world_half = MAP_WORLD_HALF
-        state.last_edge = 0
-        -- Vanilla resets minimap zoom to Medium (tier 2 = 1.5) on every new mission
-        state.zoom_tier = 2
-        state.scale = ZOOM_SCALES[2]
-        state.zoom_from = ZOOM_SCALES[2]
-        state.zoom_to = ZOOM_SCALES[2]
-        state.zoom_t = 1.0
-        state.pan_active = false
-        state.cursor_x, state.cursor_y = 0, 0
-        state.cursor_target_x, state.cursor_target_y = 0, 0
-        state.center_rel_x, state.center_rel_y = 0, 0
-        state.cur_rel_x, state.cur_rel_y = 0, 0
-        state.last_open_px, state.last_open_py = nil, nil
-        state.destroyed_units = {}
-        state.destroyed_spots = {}
-        state.discovered_objs = {}
-        state.initial_obj_meshes = {}
-        state.last_log_sig = ''
+        reset_mission_state()
     end
 
     local step = (type(dt) == 'number' and dt > 0 and dt < 1) and dt or 0.016
     state.mission_time = state.mission_time + step
     if not state.size_detected and state.mission_time >= 2.0 then
         state.size_detected = true
+        local szt0 = prof_on and perf_clock() or nil
         pcall(detect_map_size_from_world, sr, world)
+        if prof_on then perf_record_span('size', szt0) end
     end
     state.accum = state.accum + step
     if state.accum >= SCAN_INTERVAL then
         state.accum = 0
+        local sct0 = prof_on and perf_clock() or nil
         pcall(scan_targets, sr, world)
+        if prof_on then perf_record_span('scan', sct0) end
     end
 
     if state.zoom_t < 1.0 then
@@ -3375,17 +3661,18 @@ function mod.on_update(ctx, dt)
         end
     end
 
+    local pad = active_pad(sr)
     local wrist_open, in_vehicle = is_minimap_open(sr, world, pl)
     if wrist_open or not in_vehicle or (pl ~= nil and not pl.alive) then
         -- Whenever wrist-pad animation is active, the player is on foot -> never latch veh_map_open.
         state.veh_map_open = false
     elseif (not state.prev_raw_wrist_open) and (not state.esc_open) then
         -- Support custom Map keybinds (keyboard or mouse buttons, Press/Tap/Hold) from input_settings.config.
-        poll_vehicle_map_binds(sr)
+        poll_vehicle_map_binds(sr, pad)
     end
     state.prev_raw_wrist_open = wrist_open
     local open = wrist_open or (in_vehicle and state.veh_map_open)
-    update_esc_menu_state(sr, open)
+    update_esc_menu_state(sr, open, pad)
     if state.esc_open then
         open = false
         state.veh_map_open = false
@@ -3416,7 +3703,7 @@ function mod.on_update(ctx, dt)
             state.dirty = true
         end
         state.map_open_age = (state.map_open_age or 0) + step
-        poll_map_inputs(sr, px, py, step, sm_vx, sm_vy)
+        poll_map_inputs(sr, px, py, step, sm_vx, sm_vy, pad)
         if not state.pan_active then
             if px ~= nil and py ~= nil then
                 state.last_open_px = px
@@ -3452,7 +3739,9 @@ function mod.on_update(ctx, dt)
                 state.dirty = false
                 state.draw_accum = 0
                 state.last_cx_w, state.last_cy_w, state.last_sc = cx_w, cy_w, sc
+                local drt0 = prof_on and perf_clock() or nil
                 draw_overlay(px, py)
+                if prof_on then perf_record_span('draw', drt0) end
             end
         end
     elseif state.map_open then
@@ -3467,6 +3756,7 @@ function mod.on_update(ctx, dt)
         state.last_cx_w, state.last_cy_w, state.last_sc = nil, nil, nil
         clear_overlay()
     end
+    if prof_on then perf_finish_frame(prof_t0, prof_kb0, prof_dt, true) end
 end
 
 function mod.on_disable() cleanup() end

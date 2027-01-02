@@ -86,6 +86,7 @@ def validate_lua_syntax(source: bytes) -> None:
     try:
         from lupa.luajit21 import LuaRuntime
     except ImportError:
+        print('WARNING: lupa not installed; skipping Lua 5.1 syntax validation!')
         return
     lua = LuaRuntime(encoding=None)
     lua.execute(b'assert(loadstring(...))', source)
