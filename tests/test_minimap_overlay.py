@@ -566,13 +566,49 @@ class MinimapOverlayTests(unittest.TestCase):
         _, dead3 = inspect(make_sr([1598015127]), 5, b'il_encounter_ship_landed', 10.0, 20.0, False)
         _, dead4 = inspect(make_sr([1718780993]), 6, b'bug_spawner_medium_01', 10.0, 20.0, False)
         _, dead5 = inspect(make_sr([-561984569]), 7, b'bug_spawner_large_01', 10.0, 20.0, False)
-        _, dead6 = inspect(make_sr([1718780993]), 8, b'cy_uranium_silo', 10.0, 20.0, True)
+        _, dead6 = inspect(make_sr([829991945]), 8, b'cy_jammer_base', 10.0, 20.0, False)
         _, dead7 = inspect(make_sr([452566699]), 9, b'cy_bio_processor', 10.0, 20.0, True)
+        _, live_silo = inspect(make_sr([1718780993]), 10, b'cy_uranium_silo', 10.0, 20.0, True)
         self.assertTrue(bool(dead3))
         self.assertTrue(bool(dead4))
         self.assertTrue(bool(dead5))
         self.assertTrue(bool(dead6))
         self.assertTrue(bool(dead7))
+        self.assertFalse(bool(live_silo))
+
+    def test_silo_explosion_event_filtering(self):
+        rec_exp = self.mod[b'_record_explosion']
+        is_dead = self.mod[b'_is_unit_destroyed']
+        st = self.mod[b'_state']
+        st[b'destroyed_units'] = self.lua.table_from({})
+        st[b'destroyed_spots'] = self.lua.table_from({})
+        st[b'silo_spots'] = self.lua.table_from([
+            self.lua.table_from({b'x': 149.8, b'y': 117.8}),
+            self.lua.table_from({b'x': 123.7, b'y': 84.2}),
+        ])
+        st[b'accum'] = 0.0
+        sr = self.lua.eval('{ Unit = { id = function() return 0 end } }')
+
+        # 1. Weapon/stratagem explosion (has source_type) at exact silo pos -> ignored
+        rec_exp(self.lua.eval('{ source_type = 12345, position = { x = 149.8, y = 117.8, z = 4.5 } }'))
+        self.assertFalse(bool(is_dead(sr, 1, 149.8, 117.8, b'destroy')))
+        self.assertEqual(float(st[b'accum']), 0.0)
+
+        # 2. Sourceless explosion 5m / 1m away -> ignored
+        rec_exp(self.lua.eval('{ position = { x = 154.8, y = 117.8, z = 4.5 } }'))
+        rec_exp(self.lua.eval('{ position = { x = 150.8, y = 117.8, z = 4.5 } }'))
+        self.assertFalse(bool(is_dead(sr, 1, 149.8, 117.8, b'destroy')))
+
+        # 2b. Bot structure blast at silo center with source_id / owner_name -> ignored
+        rec_exp(self.lua.eval('{ source_id = 788, position = { x = 149.8, y = 117.8, z = 4.7 } }'))
+        rec_exp(self.lua.eval('{ owner_name = "cha_soldier", position = { x = 149.8, y = 117.8, z = 4.7 } }'))
+        self.assertFalse(bool(is_dead(sr, 1, 149.8, 117.8, b'destroy')))
+
+        # 3. Sourceless silo level-0 destruction explosion at silo center -> marks only that silo destroyed
+        rec_exp(self.lua.eval('{ position = { x = 149.8, y = 117.8, z = 4.5 } }'))
+        self.assertTrue(bool(is_dead(sr, 1, 149.8, 117.8, b'destroy')))
+        self.assertFalse(bool(is_dead(sr, 2, 123.7, 84.2, b'destroy')))
+        self.assertGreaterEqual(float(st[b'accum']), 2.0)
 
     def test_mod_manager_zip_package_format(self):
         import json, re, struct, zipfile

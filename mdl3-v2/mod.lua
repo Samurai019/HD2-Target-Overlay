@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.15 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.16 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.15'
+local VERSION = '2.15.16'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -320,6 +320,7 @@ local state = {
     markers = {},
     destroyed_units = {},
     destroyed_spots = {},
+    silo_spots = {},
     discovered_objs = {},
     initial_obj_meshes = {},
     subs = {},
@@ -674,6 +675,7 @@ local STRUCTURE_KEYWORDS = {
     'shrieker', 'fog_generator', 'spore', 'jammer', 'blocker', 'scrambler',
     'mortar', 'turret', 'detector', 'gunship', 'bunker', 'cannon', 'monolith',
     'warp_ship', 'dropship', 'bio_processor', 'aa_', 'anti_air',
+    'silo', 'uranium', 'fuel', 'stockpile', 'ammunition', 'dish', 'network_tower',
 }
 
 local function is_structure_event_name(name)
@@ -719,6 +721,34 @@ local function record_destroyed(e, is_bughole)
     end
 end
 
+-- Fuel silo (cy_uranium_silo) swaps unit visibility groups ('whole' -> 'destroyed') without
+-- toggling Mesh.visibility or firing entity_died, while emitting a sourceless level-0 Explosion
+-- at its exact game_mesh center (d ~= 0.0m, source_type == nil). Match that to clear the marker.
+local function record_explosion(e)
+    -- Silo destruction blast carries NO source_type / source_id / owner_name (live-verified 2 matches,
+    -- 0 false positives among 221 events); bot-structure death blasts all carry source_id or owner_name.
+    if type(e) ~= 'table' or e.source_type ~= nil or e.source_id ~= nil or e.owner_name ~= nil then return end
+    local silos = state.silo_spots
+    if type(silos) ~= 'table' or #silos == 0 then return end
+    local ex, ey = extract_event_xy(e)
+    if ex == nil or ey == nil then return end
+    local matched = false
+    for i = 1, #silos do
+        local s = silos[i]
+        local dx, dy = ex - s.x, ey - s.y
+        if dx * dx + dy * dy <= 0.0625 then -- <= 0.25m from silo center (live samples: d = 0.00m)
+            state.destroyed_spots[#state.destroyed_spots + 1] = {
+                x = s.x, y = s.y,
+                r2 = 2.25, -- 1.5m radius (clears only this silo's own marker)
+            }
+            matched = true
+        end
+    end
+    if matched then
+        state.accum = SCAN_INTERVAL -- trigger immediate rescan on next frame
+    end
+end
+
 local function is_unit_destroyed(sr, u, x, y, kind)
     if kind == 'credit' or kind == 'medal' or kind == 'blackbox' then return false end
     if type(sr.Unit.id) == 'function' then
@@ -758,6 +788,8 @@ local function subscribe_hub()
     if ok1 and s1 ~= nil then state.subs[#state.subs + 1] = s1 end
     local ok2, s2 = pcall(D.on, 'entity_died', function(e) pcall(record_destroyed, e, false) end)
     if ok2 and s2 ~= nil then state.subs[#state.subs + 1] = s2 end
+    local ok4, s4 = pcall(D.on, 'explosion', function(e) pcall(record_explosion, e) end)
+    if ok4 and s4 ~= nil then state.subs[#state.subs + 1] = s4 end
     local ok3, s3 = pcall(D.on, 'mission_started', function(e)
         if type(e) == 'table' and type(e.mode) == 'string' then
             state.mission_mode = e.mode
@@ -775,7 +807,6 @@ local GENERIC_RUBBLE_HASHES = {
     [57605601]   = true,  -- g_rubble_LOD2
     [582338729]  = true,  -- g_rubble_LOD3
     [258540151]  = true,  -- g_rubble_LOD4
-    [-847359549] = true,  -- g_rubble_shadow
 }
 local CYBORG_FACTORY_RUBBLE_HASHES = {
     [1781640891] = true,  -- 0x6a31aebb (rubble LOD0)
@@ -790,15 +821,12 @@ local IL_SPAWNER_RUBBLE_HASHES = {
     [1002416749]  = true, -- il_spawner_rubble_LOD2
     [-162945492]  = true, -- il_spawner_rubble_LOD3
     [1739543051]  = true, -- il_spawner_rubble_LOD4
-    [-991960670]  = true, -- il_spawner_rubble_shadow
-    [-1453382541] = true, -- il_spawner_rubble_shadow_LOD1
-    [1753751527]  = true, -- il_spawner_rubble_shadow_LOD2
 }
 local DESTROYED_MESH_HASHES = {
-    -- cyborg_gunship_spawner_rubble (+ LOD1..LOD5 & rubble_shadow)
-    cyborg_gunship_spawner   = { [1317450050] = true, [-1195265751] = true, [1308264657] = true, [1930958619] = true, [-705296457] = true, [721038704] = true, [1273607727] = true, [-202806836] = true, [48937088] = true },
-    -- cy_detector_tower_rubble (+ LOD1..LOD4 & rubble_shadow + LOD1..LOD2)
-    cy_detector_tower        = { [-728091500] = true, [769311590] = true, [-2051215644] = true, [-1248042706] = true, [226397355] = true, [-1220944020] = true, [1301022039] = true, [-1501243529] = true },
+    -- cyborg_gunship_spawner_rubble (+ LOD1..LOD5 & live-verified rubble_shadow)
+    cyborg_gunship_spawner   = { [1317450050] = true, [-1195265751] = true, [1308264657] = true, [1930958619] = true, [-705296457] = true, [721038704] = true, [1273607727] = true, [-202806836] = true },
+    -- cy_detector_tower_rubble (+ LOD1..LOD4 & live-verified rubble_shadow LOD1..2)
+    cy_detector_tower        = { [-728091500] = true, [769311590] = true, [-2051215644] = true, [-1248042706] = true, [226397355] = true, [1301022039] = true, [-1501243529] = true },
     -- cyborg_strategem_blocker_base rubble (live-verified destroyed jammer meshes)
     cy_jammer_base           = { [829991945] = true, [1500769678] = true, [-1762313761] = true, [828283547] = true, [1186524104] = true, [1375922293] = true },
     -- Bot fabricators (shared 5-LOD rubble)
@@ -819,19 +847,19 @@ local DESTROYED_MESH_HASHES = {
     il_spawner               = IL_SPAWNER_RUBBLE_HASHES,
     il_spawner_01            = IL_SPAWNER_RUBBLE_HASHES,
     il_encounter_ship_landed = { [1598015127] = true, [-550106180] = true, [-1047088564] = true, [2032464804] = true, [676556460] = true },
-    -- Shared g_rubble (+ LOD1..LOD4 & g_rubble_shadow)
+    -- Shared g_rubble (+ LOD1..LOD4; excludes shadow meshes which may stay visible while intact)
+    -- Note: cy_uranium_silo uses SwapVisibilityGroups('whole' -> 'destroyed') and is tracked via explosion events.
     bug_spawner_medium_01    = GENERIC_RUBBLE_HASHES,
     bug_spawner_small_01     = GENERIC_RUBBLE_HASHES,
     bug_spawner_shrieker     = GENERIC_RUBBLE_HASHES,
     bug_fog_generator        = GENERIC_RUBBLE_HASHES,
     bug_fog_generator_large  = GENERIC_RUBBLE_HASHES,
-    cy_uranium_silo          = GENERIC_RUBBLE_HASHES,
     cyborg_command_bunker    = GENERIC_RUBBLE_HASHES,
     cy_orbital_cannon        = GENERIC_RUBBLE_HASHES,
-    -- g_research_station_rubble (+ LOD1..LOD4 & rubble_shadow)
-    research_station_destroy = { [-1145528713] = true, [-581818123] = true, [656717257] = true, [692143269] = true, [1521024880] = true, [737837219] = true, [-589023120] = true, [-1252907222] = true },
-    -- Bio-processor rubble_01 (+ LOD1..LOD3 & shadow)
-    cy_bio_processor         = { [452566699] = true, [-712360877] = true, [-937429166] = true, [-2044165995] = true, [-900352104] = true },
+    -- g_research_station_rubble (+ LOD1..LOD4)
+    research_station_destroy = { [-1145528713] = true, [-581818123] = true, [656717257] = true, [692143269] = true, [1521024880] = true },
+    -- Bio-processor rubble_01 (+ LOD1..LOD3)
+    cy_bio_processor         = { [452566699] = true, [-712360877] = true, [-937429166] = true, [-2044165995] = true },
     -- Network tower dish debris (g_cy_network_tower_dish_debris, g_cy_network_tower_dish_debris1)
     cy_network_tower_dish    = { [-1837081731] = true, [989167889] = true },
 }
@@ -1417,6 +1445,7 @@ local function scan_targets(sr, world)
     local raw_outposts = {}
     local raw_objectives = {}
     local raw_destroy = {}
+    local raw_silos = {}
     local raw_blackboxes = {}
     local raw_ammo, raw_stim, raw_grenade = {}, {}, {}
     local raw_hits = {}
@@ -1462,6 +1491,9 @@ local function scan_targets(sr, world)
                                         raw_objectives[#raw_objectives + 1] = {x = x, y = y, kind = 'objective', label = label}
                                     elseif kind == 'destroy' then
                                         raw_destroy[#raw_destroy + 1] = {x = x, y = y, kind = 'destroy', label = label}
+                                        if label == 'cy_uranium_silo' then
+                                            raw_silos[#raw_silos + 1] = {x = x, y = y}
+                                        end
                                     elseif kind == 'blackbox' then
                                         raw_blackboxes[#raw_blackboxes + 1] = {x = x, y = y, kind = 'blackbox', label = label}
                                     elseif kind == 'ammo' then
@@ -1553,6 +1585,7 @@ local function scan_targets(sr, world)
         markers[#markers + 1] = cl
     end
 
+    state.silo_spots = raw_silos
     state.markers = markers
     -- Self-correcting map-radius floor (ONLY for SOS joins with NO War Table exact_max_r):
     -- Never let coarse tier jumps override any continuous War Table measurement!
@@ -2961,6 +2994,7 @@ local mod = {
     _classify_holo_radius = classify_holo_radius,
     _holo_max_r_to_half = holo_max_r_to_half,
     _record_destroyed = record_destroyed,
+    _record_explosion = record_explosion,
     _is_unit_destroyed = is_unit_destroyed,
     _inspect_unit_meshes = inspect_unit_meshes,
     _is_objective_discovered = is_objective_discovered,
@@ -3005,6 +3039,7 @@ function mod.on_enable()
     state.markers = {}
     state.destroyed_units = {}
     state.destroyed_spots = {}
+    state.silo_spots = {}
     state.discovered_objs = {}
     state.initial_obj_meshes = {}
     state.dirty = true
