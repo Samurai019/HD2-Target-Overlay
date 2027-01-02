@@ -21,6 +21,7 @@ local CONFIG_PATH = nil
 local SCAN_LOG_PATH = nil
 local NEARBY_LOG_PATH = nil
 local PERF_LOG_PATH = nil
+local SILO_EXP_LOG_PATH = nil
 do
     local ok_g, appdata = pcall(function()
         if type(os) == 'table' and type(os.getenv) == 'function' then
@@ -34,6 +35,7 @@ do
         SCAN_LOG_PATH = appdata .. '\\MDL\\Helldivers2\\Mods\\TargetOverlay2\\last_scan.log'
         NEARBY_LOG_PATH = appdata .. '\\MDL\\Helldivers2\\Mods\\TargetOverlay2\\nearby_f9.log'
         PERF_LOG_PATH = appdata .. '\\MDL\\Helldivers2\\Mods\\TargetOverlay2\\perf_' .. VERSION .. '.log'
+        SILO_EXP_LOG_PATH = appdata .. '\\MDL\\Helldivers2\\Mods\\TargetOverlay2\\silo_exp.log'
     end
 end
 local PLAYER_HASH = '4d1c334d294dfa97'
@@ -102,6 +104,7 @@ local TARGETS = {
     {'cy_carry_data', 'blackbox', '9e0e5e86a44c62a1'},
     {'cyborg_carry_data', 'blackbox', '3e993c23a25e6b88'},
     -- Destroy-class main/hostile objective structures (ammo stockpile, fuel silo, bio-processor, network tower dish)
+    {'cy_ammunition_stockpile', 'destroy', '61d99052540f61a3'},
     {'cy_ammunition_stockpile_01', 'destroy', 'b8fe3a0fe1a58465'},
     {'cy_uranium_silo', 'destroy', '415fb8f8013cc896'},
     {'cy_bio_processor', 'destroy', 'd7abb6b791e48e16'},
@@ -819,23 +822,38 @@ end
 -- toggling Mesh.visibility or firing entity_died, while emitting a sourceless level-0 Explosion
 -- at its exact game_mesh center (d ~= 0.0m, source_type == nil). Match that to clear the marker.
 local function record_explosion(e)
-    -- Silo destruction blast carries NO source_type / source_id / owner_name (live-verified 2 matches,
-    -- 0 false positives among 221 events); bot-structure death blasts all carry source_id or owner_name.
-    if type(e) ~= 'table' or e.source_type ~= nil or e.source_id ~= nil or e.owner_name ~= nil then return end
+    if type(e) ~= 'table' then return end
     local silos = state.silo_spots
     if type(silos) ~= 'table' or #silos == 0 then return end
     local ex, ey = extract_event_xy(e)
     if ex == nil or ey == nil then return end
+    -- Any silo/destroy-target self-destruction blast fires at exact center (d <= 0.05m) with
+    -- source_type == nil and source_id == nil; owner_name may be nil, 'avatar_helldiver', or an enemy.
+    local is_sourceless = (e.source_type == nil and e.source_id == nil)
+    local dbg = SHOW_DEBUG or (state.options ~= nil and state.options.debug_mode == true)
     local matched = false
     for i = 1, #silos do
         local s = silos[i]
         local dx, dy = ex - s.x, ey - s.y
-        if dx * dx + dy * dy <= 0.0625 then -- <= 0.25m from silo center (live samples: d = 0.00m)
+        local d2 = dx * dx + dy * dy
+        if is_sourceless and d2 <= 0.0025 then -- <= 0.05m (exact 0.00m center; solid collision blocks external blasts)
             state.destroyed_spots[#state.destroyed_spots + 1] = {
                 x = s.x, y = s.y,
-                r2 = 2.25, -- 1.5m radius (clears only this silo's own marker)
+                r2 = 2.25, -- 1.5m radius (clears only this target's own marker)
             }
             matched = true
+        end
+        if dbg and SILO_EXP_LOG_PATH and d2 <= 25.0 and type(io) == 'table' and type(io.open) == 'function' then
+            local ok_f, fh = pcall(io.open, SILO_EXP_LOG_PATH, 'a')
+            if ok_f and fh then
+                local ts = (type(os) == 'table' and type(os.date) == 'function') and os.date('%H:%M:%S') or '00:00:00'
+                fh:write(string.format('%s | d=%.2fm hit=%s | exp=(%.1f,%.1f) target=(%.1f,%.1f) | src_type=%s src_id=%s owner=%s name=%s radius=%s\n',
+                    ts, math.sqrt(d2), tostring(is_sourceless and d2 <= 0.0025),
+                    ex, ey, s.x, s.y,
+                    tostring(e.source_type), tostring(e.source_id), tostring(e.owner_name),
+                    tostring(e.name or e.type), tostring(e.radius)))
+                fh:close()
+            end
         end
     end
     if matched then
@@ -955,8 +973,9 @@ local DESTROYED_MESH_HASHES = {
     research_station_destroy = { [-1145528713] = true, [-581818123] = true, [656717257] = true, [692143269] = true, [1521024880] = true },
     -- Bio-processor rubble_01 (+ LOD1..LOD3)
     cy_bio_processor         = { [452566699] = true, [-712360877] = true, [-937429166] = true, [-2044165995] = true },
-    -- Network tower dish debris (g_cy_network_tower_dish_debris, g_cy_network_tower_dish_debris1)
-    cy_network_tower_dish    = { [-1837081731] = true, [989167889] = true },
+    -- Note: cy_network_tower_dish debris meshes (g_cy_network_tower_dish_debris/1) keep Mesh.visibility == true
+    -- via visibility groups while intact (same as cy_uranium_silo), so do NOT list them here; tracked via
+    -- Unit.alive, entity_died, mesh baseline diff, and sourceless explosion matching.
 }
 
 -- Static animation state-machine L0 completion/destruction thresholds (SOS-safe, credited to Objective Tracker).
@@ -1503,12 +1522,18 @@ local STALKER_WEB_HASHES = {'da1a74183f3a6288', 'f48022eda756f0a5', 'fa977209d5c
 local STALKER_CORE_HASH = '20c0a84619a68f1d'
 -- Main-objective SSSD / Black Box dropoff slots:
 -- 1) colony_relay_crank within 30m of a dropoff slot is a Main Objective, not a LIDAR side objective.
--- 2) SSSD/blackbox within 1m of any dropoff slot has already been inserted and should be hidden.
+-- 2) SSSD/blackbox within 2.5m of any dropoff slot has already been inserted and should be hidden.
 local DROPOFF_SLOT_HASHES = {
     'e6d3a961347be4e3', -- content/objectives/obj_common/dropoff/dropoff_01
     '6ef13a2eaca2f67a', -- content/objectives/obj_cyborgs/cyborg_dropoff/cyborg_dropoff_01
     '646f5aebdff603cb', -- content/objectives/obj_common/entities/il_collect_black_box/il_delivery_dropoff_blackbox
     '317b2c0e4d10e293', -- content/objectives/obj_cyborgs/cyborg_hack_turrets/cy_obj_asset_hack_turrets_dropoff
+    'bb2570afa4c767d8', -- content/objectives/obj_common/upload_data/delivery_drop_off_upload
+    '534000f7801ea508', -- content/objectives/obj_common/collect_data/collect_data_drop_off
+    '245f7d8792cd23e5', -- content/objectives/obj_common/military_uplink/military_uplink_drop_off
+    'f8e53685c00d926a', -- content/objectives/obj_common/gen_delivery_drop_off
+    '4c182656063f121a', -- content/objectives/obj_cyborgs/cyborg_airbase_control_tower/control_tower_delivery_drop_off
+    'b129d3311a58ea88', -- colony/city upload relay SSSD dropoff slot (live F9 verified, d=0.2m from carry_data)
 }
 
 local function collect_resource_xy(sr, world, hex_list)
@@ -1614,9 +1639,7 @@ local function scan_targets(sr, world)
                                             raw_objectives[#raw_objectives + 1] = {x = x, y = y, kind = 'objective', label = label}
                                         elseif kind == 'destroy' then
                                             raw_destroy[#raw_destroy + 1] = {x = x, y = y, kind = 'destroy', label = label}
-                                            if label == 'cy_uranium_silo' then
-                                                raw_silos[#raw_silos + 1] = {x = x, y = y}
-                                            end
+                                            raw_silos[#raw_silos + 1] = {x = x, y = y}
                                         elseif kind == 'blackbox' then
                                             raw_blackboxes[#raw_blackboxes + 1] = {x = x, y = y, kind = 'blackbox', label = label}
                                         elseif kind == 'ammo' then
@@ -1658,10 +1681,10 @@ local function scan_targets(sr, world)
         raw_objectives = kept_obj
     end
 
-    -- Hide inserted SSSD / Black Box mission items co-located with a dropoff slot (within 1m)
+    -- Hide inserted SSSD / Black Box mission items co-located with a dropoff slot (within 2.5m)
     if #raw_blackboxes > 0 then
         for _, p in ipairs(raw_blackboxes) do
-            if not (dropoffs and #dropoffs > 0 and has_point_near(dropoffs, p.x, p.y, 1.0)) then
+            if not (dropoffs and #dropoffs > 0 and has_point_near(dropoffs, p.x, p.y, 6.25)) then
                 markers[#markers + 1] = {x = p.x, y = p.y, kind = 'blackbox'}
             end
         end
@@ -2162,6 +2185,12 @@ local function detect_map_size_from_world(sr, world)
         local chosen_half, chosen_edge = holo_half, holo_edge
         if diff == 1 and chosen_half < MAP_225_HALF then
             chosen_half, chosen_edge = MAP_225_HALF, world_edge
+        elseif (diff == 1 or world_half_est == MAP_225_HALF) and chosen_half > 216.0 and chosen_half < 235.52 then
+            -- holo_exact_max_r is a strict lower bound: >216m cannot be 215.04m Commando N1, so snap to 235.52m Standard N1.
+            chosen_half = 235.52
+        elseif chosen_half > 392.0 and chosen_half < MAP_WORLD_HALF then
+            -- Snap standard 400m maps whose outermost War Table prop stopped a few meters short of 399.36m.
+            chosen_half = MAP_WORLD_HALF
         elseif world_half_est ~= nil and (state.holo_cnt or 0) < 60 and chosen_half < world_half_est - 20.0 then
             chosen_half, chosen_edge = world_half_est, world_edge
         end

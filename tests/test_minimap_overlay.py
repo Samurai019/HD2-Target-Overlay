@@ -596,20 +596,26 @@ class MinimapOverlayTests(unittest.TestCase):
         self.assertFalse(bool(is_dead(sr, 1, 149.8, 117.8, b'destroy')))
         self.assertEqual(float(st[b'accum']), 0.0)
 
-        # 2. Sourceless explosion 5m / 1m away -> ignored
+        # 2. Sourceless explosion 5m / 1m / 0.20m away -> ignored (must be <= 0.05m exact center)
         rec_exp(self.lua.eval('{ position = { x = 154.8, y = 117.8, z = 4.5 } }'))
         rec_exp(self.lua.eval('{ position = { x = 150.8, y = 117.8, z = 4.5 } }'))
+        rec_exp(self.lua.eval('{ position = { x = 150.0, y = 117.8, z = 4.5 } }'))
         self.assertFalse(bool(is_dead(sr, 1, 149.8, 117.8, b'destroy')))
 
-        # 2b. Bot structure blast at silo center with source_id / owner_name -> ignored
+        # 2b. Weapon/structure blast at silo center with source_id -> ignored
         rec_exp(self.lua.eval('{ source_id = 788, position = { x = 149.8, y = 117.8, z = 4.7 } }'))
-        rec_exp(self.lua.eval('{ owner_name = "cha_soldier", position = { x = 149.8, y = 117.8, z = 4.7 } }'))
         self.assertFalse(bool(is_dead(sr, 1, 149.8, 117.8, b'destroy')))
 
-        # 3. Sourceless silo level-0 destruction explosion at silo center -> marks only that silo destroyed
+        # 3. Sourceless silo level-0 destruction explosion at silo center (any owner_name)
         rec_exp(self.lua.eval('{ position = { x = 149.8, y = 117.8, z = 4.5 } }'))
         self.assertTrue(bool(is_dead(sr, 1, 149.8, 117.8, b'destroy')))
         self.assertFalse(bool(is_dead(sr, 2, 123.7, 84.2, b'destroy')))
+        self.assertGreaterEqual(float(st[b'accum']), 2.0)
+
+        # 4. Player- or enemy-triggered silo self-destruction blast (nil source_type/source_id, d=0.00m)
+        st[b'accum'] = 0.0
+        rec_exp(self.lua.eval('{ owner_name = "tank_turret_rocketlauncher", position = { x = 123.7, y = 84.2, z = 4.5 } }'))
+        self.assertTrue(bool(is_dead(sr, 2, 123.7, 84.2, b'destroy')))
         self.assertGreaterEqual(float(st[b'accum']), 2.0)
 
     def test_gamepad_zoom_dpad_pan_and_vehicle_map_bind(self):
@@ -1042,6 +1048,110 @@ class MinimapOverlayTests(unittest.TestCase):
         )
         self.assertAlmostEqual(mx, 123.0, places=2)
         self.assertAlmostEqual(my, -45.0, places=2)
+
+    def test_network_tower_dish_intact_with_debris_mesh_is_not_hidden(self):
+        # Intact cy_network_tower_dish may report debris meshes as Mesh.visibility==true via visibility groups.
+        cnt, kind = self.lua.execute(
+            b'''
+            local mod = ...
+            local st = mod._state
+            st.config_path = ''
+            mod.on_enable()
+            local dish1, dish2 = { x = -80.0, y = -108.0 }, { x = -82.0, y = -109.0 }
+            local world = {}
+            _G.HD2Data = {
+                mission = function() return { in_mission = true } end,
+                ready = function() return false end,
+            }
+            _G.stingray = {
+                Application = { main_world = function() return world end },
+                World = {
+                    num_units = function() return 500 end,
+                    units_by_resource = function(_, id)
+                        if id == 'dbeec18f32bd0f0d' then return { dish1, dish2 } end
+                        return {}
+                    end,
+                },
+                IdString64 = { from_hex = function(h) return h end },
+                Vector3 = {
+                    x = function(v) return v[1] end,
+                    y = function(v) return v[2] end,
+                    z = function(v) return v[3] end,
+                },
+                Unit = {
+                    alive = function() return true end,
+                    world_position = function(u) return { u.x, u.y, 0.0 } end,
+                    num_meshes = function() return 2 end,
+                    mesh = function(_, i) return i end,
+                },
+                Mesh = {
+                    visibility = function() return true end,
+                    name = function(m) return (m == 1) and -1837081731 or 989167889 end,
+                },
+            }
+            mod.on_update(nil, 0.016)
+            return #st.markers, (#st.markers > 0 and st.markers[1].kind or '')
+            ''',
+            self.mod,
+        )
+        self.assertEqual(cnt, 1)
+        self.assertEqual(kind, b'destroy')
+
+    def test_sssd_inserted_into_upload_dropoff_within_2_5m_is_hidden(self):
+        # carry_data within 2.5m of delivery_drop_off_upload (bb2570afa4c767d8) or
+        # colony upload dropoff (b129d3311a58ea88) must be hidden; distant carry_data stays visible.
+        cnt, mx, my = self.lua.execute(
+            b'''
+            local mod = ...
+            local st = mod._state
+            st.config_path = ''
+            mod.on_enable()
+            local sssd_inserted1 = { x = -186.4, y = 11.5 }
+            local sssd_inserted2 = { x = -65.6,  y = 61.4 }
+            local sssd_free      = { x = 76.4,   y = -11.5 }
+            local dropoff1       = { x = -185.0, y = 12.8 } -- ~1.91m from sssd_inserted1
+            local dropoff2       = { x = -65.6,  y = 61.6 } -- 0.2m from sssd_inserted2 (live F9)
+            local world = {}
+            _G.HD2Data = {
+                mission = function() return { in_mission = true } end,
+                ready = function() return false end,
+            }
+            _G.stingray = {
+                Application = { main_world = function() return world end },
+                World = {
+                    num_units = function() return 500 end,
+                    units_by_resource = function(_, id)
+                        if id == 'f41432892465c5fd' then return { sssd_inserted1, sssd_inserted2, sssd_free } end
+                        if id == 'bb2570afa4c767d8' then return { dropoff1 } end
+                        if id == 'b129d3311a58ea88' then return { dropoff2 } end
+                        return {}
+                    end,
+                },
+                IdString64 = { from_hex = function(h) return h end },
+                Vector3 = {
+                    x = function(v) return v[1] end,
+                    y = function(v) return v[2] end,
+                    z = function(v) return v[3] end,
+                },
+                Unit = {
+                    alive = function() return true end,
+                    world_position = function(u) return { u.x, u.y, 0.0 } end,
+                    num_meshes = function() return 1 end,
+                    mesh = function() return 1 end,
+                },
+                Mesh = {
+                    visibility = function() return true end,
+                    name = function() return 42 end,
+                },
+            }
+            mod.on_update(nil, 0.016)
+            return #st.markers, (#st.markers > 0 and st.markers[1].x or 0), (#st.markers > 0 and st.markers[1].y or 0)
+            ''',
+            self.mod,
+        )
+        self.assertEqual(cnt, 1)
+        self.assertAlmostEqual(mx, 76.4, places=1)
+        self.assertAlmostEqual(my, -11.5, places=1)
 
 
 if __name__ == '__main__':

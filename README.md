@@ -86,7 +86,7 @@
 | [`mdl3-v2/mod.lua`](mdl3-v2/mod.lua) | **主线 v2.x 源码**（纯 Lua 5.1，零 FFI / 零内存读取） |
 | [`mdl3-v2/build.py`](mdl3-v2/build.py) | 打包 Arsenal / HD2ModManager 标准 ZIP（`.patch_0` + `manifest.json`） |
 | [`mdl3-v2/README.md`](mdl3-v2/README.md) | v2.x 详细开发与发版说明 |
-| [`tests/`](tests/) | 离线单元测试与回归套件（135 项测试） |
+| [`tests/`](tests/) | v2 主线离线单元测试与回归套件（27 项，旧版 v1 归档于 `tests/legacy/`） |
 | [`docs/legacy/`](docs/legacy/) | 历史旧版 v1.3.7 文档与诊断记录归档 |
 
 ```powershell
