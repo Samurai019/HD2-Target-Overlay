@@ -448,7 +448,7 @@ class MinimapOverlayTests(unittest.TestCase):
         self.assertEqual(b0[1][b'input'], b'tab')
         self.assertEqual(b0[1][b'trigger'], b'Press')
 
-        # 2. Custom keyboard keybind with Hold trigger + gamepad entry ignored
+        # 2. Custom keyboard keybind with Hold trigger + PadDS TouchPad entry both parsed
         cfg_key = b'''
         Avatar = {
             Map = [
@@ -458,9 +458,11 @@ class MinimapOverlayTests(unittest.TestCase):
         }
         '''
         b1 = parse_binds(cfg_key)
-        self.assertEqual(b1[1][b'dev'], b'key')
-        self.assertEqual(b1[1][b'input'], b'm')
-        self.assertEqual(b1[1][b'trigger'], b'Hold')
+        self.assertEqual(b1[1][b'dev'], b'pad')
+        self.assertEqual(b1[1][b'input'], b'TouchPad')
+        self.assertEqual(b1[2][b'dev'], b'key')
+        self.assertEqual(b1[2][b'input'], b'm')
+        self.assertEqual(b1[2][b'trigger'], b'Hold')
 
         # 3. Custom mouse side button keybind
         cfg_mouse = b'General = { Map = [ { trigger = "Tap" device_type = "Mouse" input = "MouseButton4" } ] }'
@@ -609,6 +611,172 @@ class MinimapOverlayTests(unittest.TestCase):
         self.assertTrue(bool(is_dead(sr, 1, 149.8, 117.8, b'destroy')))
         self.assertFalse(bool(is_dead(sr, 2, 123.7, 84.2, b'destroy')))
         self.assertGreaterEqual(float(st[b'accum']), 2.0)
+
+    def test_gamepad_zoom_dpad_pan_and_vehicle_map_bind(self):
+        parse_binds = self.mod[b'_parse_map_keybinds']
+        poll_inputs = self.mod[b'_poll_map_inputs']
+        poll_veh = self.mod[b'_poll_vehicle_map_binds']
+        st = self.mod[b'_state']
+
+        # 1. parse_map_keybinds parses PadXBOX and PadDS entries
+        cfg = b'''Avatar = {
+            Map = [
+                { device_type = "PadXBOX" input = "XboxBack" trigger = "Tap" }
+                { device_type = "PadDS" input = "Touchpad" trigger = "Tap" }
+                { device_type = "Keyboard" input = "tab" trigger = "Press" }
+            ]
+        }'''
+        binds = list(parse_binds(cfg).values())
+        devs = [b[b'dev'] for b in binds]
+        self.assertEqual(devs, [b'pad', b'pad', b'key'])
+
+        # 2. Build mock Xbox Pad1 matching live F9 button indices
+        pad_sr = self.lua.eval('''(function()
+            local btns = {}
+            local pressed_map = {}
+            local map = { d_up=0, d_down=1, d_left=2, d_right=3, start=4, back=5,
+                          left_shoulder=8, right_shoulder=9, b=13 }
+            local pad = {
+                active = function() return true end,
+                button_index = function(n) return map[n] end,
+                button = function(i) return btns[i] or 0 end,
+                pressed = function(i) return pressed_map[i] == true end,
+                _set = function(i, v, p) btns[i] = v; pressed_map[i] = p end,
+            }
+            return { Pad1 = pad }
+        end)()''')
+        pad = pad_sr[b'Pad1']
+
+        # Reset zoom & pan state
+        st[b'zoom_tier'] = 2
+        st[b'scale'] = 1.5
+        st[b'zoom_t'] = 1.0
+        st[b'pan_active'] = False
+        st[b'pan_speed'] = 0.0
+        st[b'world_half'] = 399.36
+        st[b'mouse_inited'] = True
+
+        # RB (9) zooms in: T2 -> T3
+        pad[b'_set'](9, 1.0, True)
+        poll_inputs(pad_sr, 0.0, 0.0, 0.016, 0.0, 0.0)
+        self.assertEqual(int(st[b'zoom_tier']), 3)
+        pad[b'_set'](9, 0.0, False)
+        st[b'zoom_t'] = 1.0
+        st[b'scale'] = 3.0
+
+        # Holding LB (8) continuously zooms out T3 -> T2 -> T1 as each animation completes
+        pad[b'_set'](8, 1.0, False)
+        poll_inputs(pad_sr, 0.0, 0.0, 0.016, 0.0, 0.0)
+        self.assertEqual(int(st[b'zoom_tier']), 2)
+        st[b'zoom_t'] = 1.0
+        st[b'scale'] = 1.5
+        poll_inputs(pad_sr, 0.0, 0.0, 0.016, 0.0, 0.0)
+        self.assertEqual(int(st[b'zoom_tier']), 1)
+        pad[b'_set'](8, 0.0, False)
+        st[b'zoom_tier'] = 2
+        st[b'zoom_t'] = 1.0
+        st[b'scale'] = 1.5
+
+        # D-Pad Right (3) + Up (0) pans East (+X) and North (+Y) without RMB
+        pad[b'_set'](3, 1.0, False)
+        pad[b'_set'](0, 1.0, False)
+        for _ in range(15):
+            poll_inputs(pad_sr, 10.0, 20.0, 0.016, 0.0, 0.0)
+        self.assertTrue(bool(st[b'pan_active']))
+        self.assertGreater(float(st[b'cursor_target_x']), 10.0)
+        self.assertGreater(float(st[b'cursor_target_y']), 20.0)
+        self.assertAlmostEqual(float(st[b'pan_speed']), 500.0, delta=1.0)
+        pad[b'_set'](3, 0.0, False)
+        pad[b'_set'](0, 0.0, False)
+
+        # 3. Vehicle map toggle via Pad1 Back (5)
+        st[b'veh_map_open'] = False
+        st[b'map_binds'] = self.lua.table_from([
+            self.lua.table_from({b'dev': b'pad', b'idx': 5, b'trigger': b'Tap', b'was_down': False}),
+        ])
+        pad[b'_set'](5, 1.0, True)
+        poll_veh(pad_sr)
+        self.assertTrue(bool(st[b'veh_map_open']))
+        pad[b'_set'](5, 0.0, False)
+        poll_veh(pad_sr)
+        pad[b'_set'](5, 1.0, True)
+        poll_veh(pad_sr)
+        self.assertFalse(bool(st[b'veh_map_open']))
+        pad[b'_set'](5, 0.0, False)
+
+        # 4. Pause menu toggle via Pad1 Start (4) and close via B (13)
+        upd_esc = self.mod[b'_update_esc_menu_state']
+        st[b'esc_open'] = False
+        st[b'prev_wrist_open'] = False
+        # Pressing Start while map is closed does not set esc_open
+        pad[b'_set'](4, 1.0, True)
+        upd_esc(pad_sr, False)
+        self.assertFalse(bool(st[b'esc_open']))
+        pad[b'_set'](4, 0.0, False)
+        upd_esc(pad_sr, True)
+        # Pressing Start while map is open hides overlay (esc_open = true)
+        pad[b'_set'](4, 1.0, True)
+        upd_esc(pad_sr, True)
+        self.assertTrue(bool(st[b'esc_open']))
+        pad[b'_set'](4, 0.0, False)
+        upd_esc(pad_sr, True)
+        # Pressing Start again resumes overlay (esc_open = false)
+        pad[b'_set'](4, 1.0, True)
+        upd_esc(pad_sr, True)
+        self.assertFalse(bool(st[b'esc_open']))
+        pad[b'_set'](4, 0.0, False)
+        upd_esc(pad_sr, True)
+        # Pressing Start then B (13) also closes esc_open
+        pad[b'_set'](4, 1.0, True)
+        upd_esc(pad_sr, True)
+        self.assertTrue(bool(st[b'esc_open']))
+        pad[b'_set'](4, 0.0, False)
+        upd_esc(pad_sr, True)
+        pad[b'_set'](13, 1.0, True)
+        upd_esc(pad_sr, True)
+        self.assertFalse(bool(st[b'esc_open']))
+        pad[b'_set'](13, 0.0, False)
+
+    def test_follow_player_border_return_clamp(self):
+        st = self.mod[b'_state']
+        step_clamp = self.mod[b'_step_follow_player_clamp']
+        center = self.mod[b'_compute_map_center']
+
+        st[b'world_half'] = 400.0
+        st[b'scale'] = 1.5
+        st[b'zoom_t'] = 1.0
+        st[b'pan_active'] = False
+        st[b'center_rel_x'] = 0.0
+        st[b'center_rel_y'] = 0.0
+        st[b'cur_rel_x'] = 0.0
+        st[b'cur_rel_y'] = 0.0
+
+        # max_c = 400 - 224/1.5 = 250.6667
+        max_c = 400.0 - 224.0 / 1.5
+        # 1. Walk past max_c to x=300 -> center clamped to max_c, center_rel_x = max_c - 300
+        step_clamp(300.0, 0.0)
+        cx, cy, _ = center(300.0, 0.0)
+        self.assertAlmostEqual(cx, max_c, places=2)
+        self.assertAlmostEqual(float(st[b'center_rel_x']), max_c - 300.0, places=2)
+
+        # 2. Walk back inward to x=200 without panning -> native keeps center_rel_x offset!
+        step_clamp(200.0, 0.0)
+        cx, cy, _ = center(200.0, 0.0)
+        self.assertAlmostEqual(cx, 200.0 + (max_c - 300.0), places=2)
+        self.assertAlmostEqual(float(st[b'cur_rel_x']), 0.0, places=2)
+
+        # 3. Zooming snaps center_rel back to cur_rel (matching native 0x18ac888)
+        st[b'zoom_t'] = 0.5
+        step_clamp(200.0, 0.0)
+        cx, cy, _ = center(200.0, 0.0)
+        self.assertAlmostEqual(cx, 200.0, places=2)
+
+        # 4. Reset state cleanly for subsequent tests
+        st[b'zoom_t'] = 1.0
+        st[b'center_rel_x'] = 0.0
+        st[b'center_rel_y'] = 0.0
+        st[b'cur_rel_x'] = 0.0
+        st[b'cur_rel_y'] = 0.0
 
     def test_mod_manager_zip_package_format(self):
         import json, re, struct, zipfile

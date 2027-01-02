@@ -1,5 +1,5 @@
 -- HD2-Addon: mods/astla/target_overlay_2
--- Target Overlay 2.15.16 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
+-- Target Overlay 2.15.17 (Pure PUC Lua 5.1 + MDL3.gui + HD2Data, ZERO FFI, ZERO memory reads)
 --
 -- Features:
 --   * Full-map 3D unit scanning for outposts, stalker lairs, side objectives,
@@ -12,7 +12,7 @@
 --   * Smart cleanup: spawner destruction events, wreck mesh detection, 35m side-objective
 --     proximity handoff, and 3-tier adaptive redraw throttling.
 
-local VERSION = '2.15.16'
+local VERSION = '2.15.17'
 local IS_PACKED_ADDON = false -- set to true by build.py when packing .patch_0
 local SHOW_DEBUG = false -- runtime toggle controlled by Mod Options Menu (debug_mode, default false)
 
@@ -304,6 +304,12 @@ local state = {
     cursor_y = 0,
     cursor_target_x = 0,
     cursor_target_y = 0,
+    center_rel_x = 0,
+    center_rel_y = 0,
+    cur_rel_x = 0,
+    cur_rel_y = 0,
+    last_open_px = nil,
+    last_open_py = nil,
     rmb_was_down = false,
     pan_speed = 0,
     mouse_ema_x = 0,
@@ -2192,6 +2198,40 @@ local function clamp_cursor_world(nx, ny, sc, world_half)
     return ccx + ox, ccy + oy
 end
 
+-- Native 0x18ab5c0 follow-player clamp:
+-- While not panned, native stores map_center and cursor as offsets relative to the live player
+-- position, clamping map_center into [-max_c, +max_c] and pulling cursor within r_disc of map_center.
+-- Because the clamped offset persists when the player walks back inward (e.g. returning from the
+-- traitor/out-of-bounds zone) until panning or zooming resets map_center = cursor (0x18ac888),
+-- mirroring this state eliminates the border/traitor-zone return offset.
+local function step_follow_player_clamp(px_world, py_world)
+    if state.pan_active or px_world == nil or py_world == nil then return end
+    local sc = state.scale
+    if type(sc) ~= 'number' or sc <= 0 then return end
+    local cx_r = state.center_rel_x or 0
+    local cy_r = state.center_rel_y or 0
+    local ux_r = state.cur_rel_x or 0
+    local uy_r = state.cur_rel_y or 0
+    if (state.zoom_t or 1.0) < 1.0 then
+        cx_r, cy_r = ux_r, uy_r
+    end
+    local dx = ux_r - cx_r
+    local dy = uy_r - cy_r
+    local dist = math.sqrt(dx * dx + dy * dy)
+    local r_disc = current_cursor_disc_radius() / sc
+    if dist > r_disc and dist > 0.001 then
+        ux_r = cx_r + dx * (r_disc / dist)
+        uy_r = cy_r + dy * (r_disc / dist)
+    end
+    local max_c = math.max(0, state.world_half - current_map_radius() / sc)
+    cx_r = clamp(px_world + cx_r, -max_c, max_c) - px_world
+    cy_r = clamp(py_world + cy_r, -max_c, max_c) - py_world
+    state.center_rel_x = cx_r
+    state.center_rel_y = cy_r
+    state.cur_rel_x = ux_r
+    state.cur_rel_y = uy_r
+end
+
 -- Independent X/Y square viewport clamp:
 -- max_c = max(0, world_half - map_r / scale)
 local function compute_map_center(px_world, py_world)
@@ -2205,7 +2245,8 @@ local function compute_map_center(px_world, py_world)
     if state.pan_active then
         tx, ty = state.cursor_x, state.cursor_y
     else
-        tx, ty = px_world or 0, py_world or 0
+        tx = (px_world or 0) + (state.center_rel_x or 0)
+        ty = (py_world or 0) + (state.center_rel_y or 0)
     end
     return clamp(tx, -max_c, max_c), clamp(ty, -max_c, max_c), sc
 end
@@ -2217,6 +2258,103 @@ local MOUSE_BIND_ALIASES = {
     MouseButton4 = { 'extra_1', 'x1', 'mouse 4', 'button4' },
     MouseButton5 = { 'extra_2', 'x2', 'mouse 5', 'button5' },
 }
+
+local PAD_BIND_ALIASES = {
+    XboxBack          = { 'back', 'view', 'select' },
+    Back              = { 'back', 'view', 'select' },
+    View              = { 'back', 'view', 'select' },
+    Touchpad          = { 'touch', 'touchpad', 'back', 'select' },
+    TouchPad          = { 'touch', 'touchpad', 'back', 'select' },
+    Touch             = { 'touch', 'touchpad', 'back', 'select' },
+    XboxStart         = { 'start', 'options' },
+    Start             = { 'start', 'options' },
+    Options           = { 'start', 'options' },
+    XboxUp            = { 'd_up', 'up' },
+    DUp               = { 'd_up', 'up' },
+    XboxDown          = { 'd_down', 'down' },
+    DDown             = { 'd_down', 'down' },
+    XboxLeft          = { 'd_left', 'left' },
+    DLeft             = { 'd_left', 'left' },
+    XboxRight         = { 'd_right', 'right' },
+    DRight            = { 'd_right', 'right' },
+    XboxRightShoulder = { 'right_shoulder', 'r1' },
+    R1                = { 'right_shoulder', 'r1' },
+    XboxLeftShoulder  = { 'left_shoulder', 'l1' },
+    L1                = { 'left_shoulder', 'l1' },
+    XboxA             = { 'a', 'cross' },
+    Cross             = { 'a', 'cross' },
+    XboxB             = { 'b', 'circle' },
+    Circle            = { 'b', 'circle' },
+    XboxX             = { 'x', 'square' },
+    Square            = { 'x', 'square' },
+    XboxY             = { 'y', 'triangle' },
+    Triangle          = { 'y', 'triangle' },
+    XboxLeftThumb     = { 'left_thumb', 'l3' },
+    L3                = { 'left_thumb', 'l3' },
+    XboxRightThumb    = { 'right_thumb', 'r3' },
+    R3                = { 'right_thumb', 'r3' },
+}
+
+local function active_pad(sr)
+    if type(sr) ~= 'table' then return nil end
+    for _, pname in ipairs({ 'Pad1', 'Pad2', 'Pad3', 'Pad4' }) do
+        local P = sr[pname]
+        if type(P) == 'table' and type(P.button) == 'function' then
+            if type(P.active) ~= 'function' then
+                return P
+            end
+            local ok, act = pcall(P.active)
+            if ok and act == true then return P end
+        end
+    end
+    return nil
+end
+
+local function pad_resolve_btn(P, aliases)
+    if type(P) ~= 'table' or type(P.button_index) ~= 'function' then return nil end
+    for _, name in ipairs(aliases) do
+        local ok, idx = pcall(P.button_index, name)
+        if ok and idx ~= nil then return idx end
+    end
+    return nil
+end
+
+local function ensure_pad_indices(P)
+    if type(P) ~= 'table' then return nil end
+    if state.pad_ref == P and state.pad_idx ~= nil then return state.pad_idx end
+    state.pad_ref = P
+    state.pad_prev = {}
+    state.pad_idx = {
+        d_up     = pad_resolve_btn(P, { 'd_up', 'up' }),
+        d_down   = pad_resolve_btn(P, { 'd_down', 'down' }),
+        d_left   = pad_resolve_btn(P, { 'd_left', 'left' }),
+        d_right  = pad_resolve_btn(P, { 'd_right', 'right' }),
+        zoom_in  = pad_resolve_btn(P, { 'right_shoulder', 'r1' }),
+        zoom_out = pad_resolve_btn(P, { 'left_shoulder', 'l1' }),
+        back     = pad_resolve_btn(P, { 'back', 'touch', 'touchpad', 'view', 'select' }),
+        start    = pad_resolve_btn(P, { 'start', 'options', 'menu' }),
+        cancel   = pad_resolve_btn(P, { 'b', 'circle' }),
+    }
+    return state.pad_idx
+end
+
+local function pad_btn_down(P, idx)
+    if P == nil or idx == nil or type(P.button) ~= 'function' then return false end
+    local ok, v = pcall(P.button, idx)
+    return ok and type(v) == 'number' and v > 0.5
+end
+
+local function pad_btn_pressed(P, idx, key)
+    if P == nil or idx == nil then return false end
+    local down = pad_btn_down(P, idx)
+    local prev = state.pad_prev and state.pad_prev[key] == true
+    if state.pad_prev then state.pad_prev[key] = down end
+    if type(P.pressed) == 'function' then
+        local ok, pv = pcall(P.pressed, idx)
+        if ok and pv == true then return true end
+    end
+    return down and not prev
+end
 
 local function steam_id64_to_account(id64)
     if type(id64) ~= 'string' or #id64 < 10 or #id64 > 20 then return nil end
@@ -2243,10 +2381,14 @@ local function parse_map_keybinds(text)
                         for k, v in entry:gmatch('([%w_]+)%s*=%s*([^%s"{}%[%]]+)') do
                             if f[k] == nil then f[k] = v end
                         end
-                        if (f.device_type == 'Keyboard' or f.device_type == 'Mouse')
+                        if (f.device_type == 'Keyboard' or f.device_type == 'Mouse'
+                            or f.device_type == 'PadXBOX' or f.device_type == 'PadDS')
                             and type(f.input) == 'string' and f.input ~= '' then
+                            local dev = 'key'
+                            if f.device_type == 'Mouse' then dev = 'mouse'
+                            elseif f.device_type == 'PadXBOX' or f.device_type == 'PadDS' then dev = 'pad' end
                             out[#out + 1] = {
-                                dev = (f.device_type == 'Mouse') and 'mouse' or 'key',
+                                dev = dev,
                                 input = f.input,
                                 trigger = f.trigger or 'Press',
                             }
@@ -2328,6 +2470,8 @@ local function resolve_map_binds(sr)
     local resolved = {}
     local K = sr and sr.Keyboard
     local M = sr and sr.Mouse
+    local P = active_pad(sr) or (type(sr) == 'table' and sr.Pad1) or nil
+    local has_pad_bind = false
     for _, b in ipairs(raw_binds) do
         if b.dev == 'key' and type(K) == 'table' and type(K.button_index) == 'function' then
             local ok, idx = pcall(K.button_index, b.input)
@@ -2352,10 +2496,28 @@ local function resolve_map_binds(sr)
                     break
                 end
             end
+        elseif b.dev == 'pad' then
+            local aliases = PAD_BIND_ALIASES[b.input] or { b.input:lower() }
+            local idx = pad_resolve_btn(P, aliases)
+            if idx ~= nil then
+                resolved[#resolved + 1] = {
+                    dev = 'pad', idx = idx, aliases = aliases, trigger = b.trigger or 'Tap',
+                    label = string.upper(b.input), was_down = false,
+                }
+                has_pad_bind = true
+            end
         end
     end
     if #resolved == 0 and state.key_tab then
         resolved[1] = { dev = 'key', idx = state.key_tab, trigger = 'Press', label = 'TAB', was_down = false }
+    end
+    if not has_pad_bind then
+        local def_aliases = { 'back', 'touch', 'touchpad', 'view', 'select' }
+        local def_idx = pad_resolve_btn(P, def_aliases)
+        resolved[#resolved + 1] = {
+            dev = 'pad', idx = def_idx, aliases = def_aliases, trigger = 'Tap',
+            label = 'BACK', was_down = false,
+        }
     end
     state.map_binds = resolved
     state.map_bind_label = (resolved[1] and resolved[1].label) or 'TAB'
@@ -2366,8 +2528,9 @@ local function poll_vehicle_map_binds(sr)
     if type(binds) ~= 'table' or #binds == 0 then return end
     local K = sr and sr.Keyboard
     local M = sr and sr.Mouse
-    local hold_mode = false
-    local hold_down = false
+    local P = active_pad(sr)
+    local hold_changed = false
+    local hold_val = false
     local edge_pressed = false
     for i = 1, #binds do
         local b = binds[i]
@@ -2388,17 +2551,34 @@ local function poll_vehicle_map_binds(sr)
             local ok_d, dv = pcall(M.button, b.idx)
             if ok_d and type(dv) == 'number' and dv > 0.5 then down = true end
             if down and not b.was_down then pressed = true end
+        elseif b.dev == 'pad' and P ~= nil then
+            local idx = b.idx
+            if idx == nil and b.aliases then
+                idx = pad_resolve_btn(P, b.aliases)
+                b.idx = idx
+            end
+            if idx ~= nil then
+                down = pad_btn_down(P, idx)
+                if type(P.pressed) == 'function' then
+                    local ok_p, pv = pcall(P.pressed, idx)
+                    if ok_p and pv == true then pressed = true end
+                end
+                if (not pressed) and down and not b.was_down then pressed = true end
+            end
         end
+        local was_down = (b.was_down == true)
         b.was_down = down
         if b.trigger == 'Hold' then
-            hold_mode = true
-            if down then hold_down = true end
+            if down ~= was_down then
+                hold_changed = true
+                hold_val = down
+            end
         elseif pressed then
             edge_pressed = true
         end
     end
-    if hold_mode then
-        state.veh_map_open = hold_down
+    if hold_changed then
+        state.veh_map_open = hold_val
     elseif edge_pressed then
         state.veh_map_open = not state.veh_map_open
     end
@@ -2445,16 +2625,28 @@ end
 
 local function update_esc_menu_state(sr, wrist_open)
     local K = sr and sr.Keyboard
+    local menu_toggle = false
     if state.key_esc and type(K) == 'table' and type(K.pressed) == 'function' then
         local ok, p = pcall(K.pressed, state.key_esc)
-        if ok and p then
-            if state.esc_open then
-                state.esc_open = false
-            elseif wrist_open then
-                state.esc_open = true
-            end
-            state.prev_cur_x, state.prev_cur_y = nil, nil
+        if ok and p then menu_toggle = true end
+    end
+    local P = active_pad(sr)
+    local pidx = P and ensure_pad_indices(P) or nil
+    local pad_start = (P and pidx) and pad_btn_pressed(P, pidx.start, 'start') or false
+    local pad_cancel = (P and pidx) and pad_btn_pressed(P, pidx.cancel, 'cancel') or false
+    if pad_start then menu_toggle = true end
+
+    if menu_toggle then
+        if state.esc_open then
+            state.esc_open = false
+        elseif wrist_open then
+            state.esc_open = true
         end
+        state.prev_cur_x, state.prev_cur_y = nil, nil
+    elseif state.esc_open and pad_cancel then
+        -- Gamepad B / Circle acts as Back/Close in HD2 pause menu
+        state.esc_open = false
+        state.prev_cur_x, state.prev_cur_y = nil, nil
     end
     -- Auto-recover if player closed ESC menu via RMB / mouse click instead of pressing ESC:
     -- 1) RMB pressed while in ESC menu (RMB acts as Back/Close in HD2 ESC menu)
@@ -2655,74 +2847,98 @@ local function poll_map_inputs(sr, px_world, py_world, step, sm_vx, sm_vy)
     init_inputs(sr)
     local changed = false
     local M = sr and sr.Mouse
-    if type(M) == 'table' then
-        -- 1. Scroll wheel zoom (exact 3 tiers: 0.560897 / 1.500000 / 3.000000)
-        -- Vanilla ignores scroll input while a zoom transition animation is in progress.
-        if state.zoom_t >= 1.0 and state.m_wheel_idx ~= nil and type(M.axis) == 'function' then
+    local P = active_pad(sr)
+    local pidx = P and ensure_pad_indices(P) or nil
+
+    -- 1. Zoom (Mouse wheel OR Gamepad RB/R1 zoom in, LB/L1 zoom out)
+    -- Vanilla ignores zoom input while a zoom transition animation is in progress.
+    local zoom_dir = 0
+    if state.zoom_t >= 1.0 then
+        if type(M) == 'table' and state.m_wheel_idx ~= nil and type(M.axis) == 'function' then
             local ok, v = pcall(M.axis, state.m_wheel_idx)
             if ok and v ~= nil then
                 local _, wy = v3_xyz(sr, v)
-                if wy ~= nil and wy > 0.5 then
-                    local next_tier = math.min(#ZOOM_SCALES, state.zoom_tier + 1)
-                    if next_tier ~= state.zoom_tier then
-                        start_zoom_to(next_tier)
-                        changed = true
-                    end
-                elseif wy ~= nil and wy < -0.5 then
-                    local next_tier = math.max(1, state.zoom_tier - 1)
-                    if next_tier ~= state.zoom_tier then
-                        start_zoom_to(next_tier)
-                        changed = true
-                    end
-                end
+                if wy ~= nil and wy > 0.5 then zoom_dir = 1
+                elseif wy ~= nil and wy < -0.5 then zoom_dir = -1 end
             end
         end
-
-        -- 2. Fallback EMA step if caller didn't pre-compute it (e.g. unit tests)
-        if sm_vx == nil or sm_vy == nil then
-            sm_vx, sm_vy = step_global_mouse_ema(sr, step)
+        if P and pidx then
+            -- Native Map.ZoomIn/ZoomOut uses Hold trigger: holding RB/LB steps continuously
+            -- through tiers as each 0.35s zoom animation completes (zoom_t >= 1.0).
+            local p_in = pad_btn_down(P, pidx.zoom_in)
+            local p_out = pad_btn_down(P, pidx.zoom_out)
+            if zoom_dir == 0 then
+                if p_in and not p_out then zoom_dir = 1
+                elseif p_out and not p_in then zoom_dir = -1 end
+            end
         end
-
-        -- 3. RMB cursor panning (exact native 0x18abecc + 0x18abffe + 0x18ac710..0x18ac86d)
-        -- Native 0x18abecc checks action 0x800000002's hold_duration (+0x1b70) > 0.0f, NOT instant
-        -- button_down (+0x1b6c). On the press frame hold_duration == 0.0, so native panning begins
-        -- on the 2nd consecutive frame RMB is held (rmb and state.rmb_was_down).
-        local rmb = false
-        if state.m_rmb_idx ~= nil and type(M.button) == 'function' then
-            local ok, val = pcall(M.button, state.m_rmb_idx)
-            if ok and type(val) == 'number' and val > 0.5 then rmb = true end
-        end
-        local rmb_held = (rmb and state.rmb_was_down == true)
-
-        if rmb_held and not state.pan_active then
-            state.cursor_x = px_world or 0
-            state.cursor_y = py_world or 0
-            state.cursor_target_x = state.cursor_x
-            state.cursor_target_y = state.cursor_y
-            state.pan_active = true
-            changed = true
-        end
-
-        local mps = ((state.options and tonumber(state.options.map_sens)) or 100) / 100.0
-        local in_x = rmb_held and (sm_vx * mps) or 0
-        local in_y = rmb_held and (sm_vy * mps) or 0
-        local has_input = (math.abs(in_x) > 1e-38 or math.abs(in_y) > 1e-38)
-        if (not has_input) and state.zoom_t >= 1.0 then
-            state.pan_speed = 0
-        else
-            state.pan_speed = math.min(PAN_RAMP_MAX, (state.pan_speed or 0) + PAN_RAMP_ACCEL * step)
-            if has_input then
-                local sc = state.scale
-                local nx = state.cursor_target_x + (state.pan_speed * in_x * step) / sc
-                local ny = state.cursor_target_y - (state.pan_speed * in_y * step) / sc
-                nx, ny = clamp_cursor_world(nx, ny, sc, state.world_half)
-                state.cursor_target_x = nx
-                state.cursor_target_y = ny
+        if zoom_dir ~= 0 then
+            local next_tier = clamp(state.zoom_tier + zoom_dir, 1, #ZOOM_SCALES)
+            if next_tier ~= state.zoom_tier then
+                start_zoom_to(next_tier)
                 changed = true
             end
         end
-        state.rmb_was_down = rmb
     end
+
+    -- 2. Fallback EMA step if caller didn't pre-compute it (e.g. unit tests)
+    if type(M) == 'table' and (sm_vx == nil or sm_vy == nil) then
+        sm_vx, sm_vy = step_global_mouse_ema(sr, step)
+    end
+    sm_vx, sm_vy = sm_vx or 0, sm_vy or 0
+
+    -- 3. Cursor panning: Mouse RMB OR Gamepad D-Pad (shared native 0x18ac5a0 3000/500 integrator)
+    local rmb = false
+    if type(M) == 'table' and state.m_rmb_idx ~= nil and type(M.button) == 'function' then
+        local ok, val = pcall(M.button, state.m_rmb_idx)
+        if ok and type(val) == 'number' and val > 0.5 then rmb = true end
+    end
+    local rmb_held = (rmb and state.rmb_was_down == true)
+
+    local pad_x, pad_y = 0, 0
+    if P and pidx then
+        if pad_btn_down(P, pidx.d_right) then pad_x = pad_x + 1 end
+        if pad_btn_down(P, pidx.d_left)  then pad_x = pad_x - 1 end
+        if pad_btn_down(P, pidx.d_down)  then pad_y = pad_y + 1 end
+        if pad_btn_down(P, pidx.d_up)    then pad_y = pad_y - 1 end
+    end
+    local pad_panning = (pad_x ~= 0 or pad_y ~= 0)
+
+    if (rmb_held or pad_panning) and not state.pan_active then
+        state.cursor_x = (px_world or 0) + (state.cur_rel_x or 0)
+        state.cursor_y = (py_world or 0) + (state.cur_rel_y or 0)
+        state.cursor_target_x = state.cursor_x
+        state.cursor_target_y = state.cursor_y
+        state.pan_active = true
+        changed = true
+    end
+
+    local mps = ((state.options and tonumber(state.options.map_sens)) or 100) / 100.0
+    local in_x, in_y = 0, 0
+    if rmb_held then
+        in_x = sm_vx * mps
+        in_y = sm_vy * mps
+    elseif pad_panning then
+        -- Native 0x18abf73 -> 0x18ac5a0: D-Pad digital +/-1 feeds directly into pan_speed (max 500 px/s, no 1/sqrt(2))
+        in_x = pad_x
+        in_y = pad_y
+    end
+    local has_input = (math.abs(in_x) > 1e-38 or math.abs(in_y) > 1e-38)
+    if (not has_input) and state.zoom_t >= 1.0 then
+        state.pan_speed = 0
+    else
+        state.pan_speed = math.min(PAN_RAMP_MAX, (state.pan_speed or 0) + PAN_RAMP_ACCEL * step)
+        if has_input then
+            local sc = state.scale
+            local nx = state.cursor_target_x + (state.pan_speed * in_x * step) / sc
+            local ny = state.cursor_target_y - (state.pan_speed * in_y * step) / sc
+            nx, ny = clamp_cursor_world(nx, ny, sc, state.world_half)
+            state.cursor_target_x = nx
+            state.cursor_target_y = ny
+            changed = true
+        end
+    end
+    state.rmb_was_down = rmb
 
     -- 3. Fine-tune map radius ([ = -5m, ] = +5m, 0 = reset to auto-detected)
     local K = sr and sr.Keyboard
@@ -2988,6 +3204,7 @@ local mod = {
     version = VERSION,
     -- Exposed for offline unit testing
     _compute_map_center = compute_map_center,
+    _step_follow_player_clamp = step_follow_player_clamp,
     _clamp_cursor_world = clamp_cursor_world,
     _cluster_points = cluster_points,
     _classify_map_size_hist = classify_map_size_hist,
@@ -3004,6 +3221,10 @@ local mod = {
     _effective_pan_gain = effective_pan_gain,
     _update_mouse_ema = update_mouse_ema,
     _parse_map_keybinds = parse_map_keybinds,
+    _resolve_map_binds = resolve_map_binds,
+    _poll_vehicle_map_binds = poll_vehicle_map_binds,
+    _poll_map_inputs = poll_map_inputs,
+    _update_esc_menu_state = update_esc_menu_state,
     _parse_game_hud_settings = parse_game_hud_settings,
     _compute_minimap_geometry = compute_minimap_geometry,
     _state = state,
@@ -3035,6 +3256,9 @@ function mod.on_enable()
     state.pan_active = false
     state.cursor_x, state.cursor_y = 0, 0
     state.cursor_target_x, state.cursor_target_y = 0, 0
+    state.center_rel_x, state.center_rel_y = 0, 0
+    state.cur_rel_x, state.cur_rel_y = 0, 0
+    state.last_open_px, state.last_open_py = nil, nil
     state.rmb_was_down = false
     state.markers = {}
     state.destroyed_units = {}
@@ -3110,6 +3334,9 @@ function mod.on_update(ctx, dt)
         state.pan_active = false
         state.cursor_x, state.cursor_y = 0, 0
         state.cursor_target_x, state.cursor_target_y = 0, 0
+        state.center_rel_x, state.center_rel_y = 0, 0
+        state.cur_rel_x, state.cur_rel_y = 0, 0
+        state.last_open_px, state.last_open_py = nil, nil
         state.destroyed_units = {}
         state.destroyed_spots = {}
         state.discovered_objs = {}
@@ -3175,6 +3402,14 @@ function mod.on_update(ctx, dt)
             state.map_shown = false
             state.pan_active = false
             state.pan_speed = 0
+            state.center_rel_x, state.center_rel_y = 0, 0
+            state.cur_rel_x, state.cur_rel_y = 0, 0
+            -- Native open_map (0x18ac910 -> 0x18acc50) calls clamp (0x18ab5c0) BEFORE updating
+            -- [rdi+0x120] (player_pos), using the stale player position from when the map was
+            -- last open. Mirroring that exact call eliminates the traitor-zone reopen offset.
+            if state.last_open_px ~= nil and state.last_open_py ~= nil then
+                step_follow_player_clamp(state.last_open_px, state.last_open_py)
+            end
             state.rmb_was_down = false
             state.last_cx_w, state.last_cy_w, state.last_sc = nil, nil, nil
             state.draw_accum = WALK_REDRAW_INTERVAL
@@ -3182,6 +3417,13 @@ function mod.on_update(ctx, dt)
         end
         state.map_open_age = (state.map_open_age or 0) + step
         poll_map_inputs(sr, px, py, step, sm_vx, sm_vy)
+        if not state.pan_active then
+            if px ~= nil and py ~= nil then
+                state.last_open_px = px
+                state.last_open_py = py
+            end
+            step_follow_player_clamp(px, py)
+        end
         if state.pan_active then
             local tx, ty = clamp_cursor_world(state.cursor_target_x, state.cursor_target_y, state.scale, state.world_half)
             state.cursor_target_x, state.cursor_target_y = tx, ty
@@ -3219,6 +3461,8 @@ function mod.on_update(ctx, dt)
         state.map_shown = false
         state.pan_active = false
         state.pan_speed = 0
+        state.center_rel_x, state.center_rel_y = 0, 0
+        state.cur_rel_x, state.cur_rel_y = 0, 0
         state.rmb_was_down = false
         state.last_cx_w, state.last_cy_w, state.last_sc = nil, nil, nil
         clear_overlay()
